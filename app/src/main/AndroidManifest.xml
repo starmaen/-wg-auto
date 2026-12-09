@@ -38,6 +38,16 @@
                 android:value="vpn_auto_selection_monitor" />
         </service>
 
+        <!-- خدمة الدمج الذكي (SmartBond): توزيع اتصالات TCP بين الواي فاي وبيانات الجوال بالروت — مستقلة عن الخدمات الأخرى -->
+        <service
+            android:name=".BondService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="bond_link_aggregation_dispatcher" />
+        </service>
+
         <!-- سكربت الإقلاع: يعيد الخدمة والحارس بعد تشغيل الهاتف -->
         <receiver
             android:name=".BootReceiver"
