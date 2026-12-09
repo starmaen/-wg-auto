@@ -309,7 +309,7 @@ class BondEngine(private val ctx: Context) {
 
     private fun Socket.closeQuietly() = try { close() } catch (e: Exception) {}
 
-    private fun handleClient(client: Socket) {
+    private suspend fun handleClient(client: Socket) {
         var up: Socket? = null
         var used: String? = null
         try {
