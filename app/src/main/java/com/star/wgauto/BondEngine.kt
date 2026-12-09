@@ -105,10 +105,10 @@ class BondEngine(private val ctx: Context) {
         scope.launch {
             try {
                 app.engine.log("🔗 تشغيل خدمة الدمج…")
-                // 1) الروت
-                val id = RootTools.su("id -u")
-                if (id.first != 0 || !id.second.trim().contains("0")) {
-                    fail("روت غير متاح — الدمج يحتاج صلاحيات الجذر")
+                                // 1) الروت: طلب صريح بمهلة 60 ثانية (نافذة Magisk/KernelSU تنتظر
+                //    ضغط المستخدم؛ الفحص القصير كان يُعلن «روت غير متاح» على جهاز مروّت)
+                if (!RootTools.requestRoot()) {
+                    fail("روت غير ممنوح — اسمح لـ WG Auto في Magisk/KernelSU ثم أعد التشغيل")
                     return@launch
                 }
                 // 2) دعم النواة لجدول الاتصالات (حل الوجهة الأصلية)
@@ -276,18 +276,25 @@ class BondEngine(private val ctx: Context) {
      * العلامة src=127.0.0.1 sport=PORT تضمن أن السطر اتصال REDIRECT خاص بنا
      * وليس اتصالاً عادياً صادفاً.
      */
-    private fun resolveOriginal(ip: String, port: Int): Pair<String, Int>? {
+            private fun resolveOriginal(ip: String, port: Int): Pair<String, Int>? {
         val dump = ctLock.withLock { lastDump }
         if (dump.isEmpty()) return null
-        val re = Regex(
-            "src=${Regex.escape(ip)} sport=$port dst=(\\S+) dport=(\\d+)" +
-                ".*src=127\\.0\\.0\\.1 sport=$PORT"
-        )
+        // صيغة سطر nf_conntrack في نواة أندرويد:
+        //   ipv4 2 tcp 6 ... src=<IP الجهاز> dst=<الوجهة> sport=<منفذ العميل> dport=<منفذ الوجهة>
+        //                    src=<الوجهة> dst=<IP الجهاز> sport=<منفذ الوجهة> dport=<منفذ العميل>
+        // أي أن ترتيب الحقول هو src ثم dst ثم sport ثم dport — والكود السابق كان
+        // يطابق src ثم sport ثم dst (ترتيب خاطئ) ويشترط علامة 127.0.0.1 غير موجودة
+        // في التربل الأصلي، فكان كل اتصال يفشل بـ«تعذر تحديد الوجهة الأصلية».
+        // الحل: نطابق التربل الأصلي عبر منفذ مصدر العميل (فريد لكل اتصال)،
+        // ونستبعد اتصال الحلقة المحلي (127.0.0.1:PORT) الذي أنشأه التطبيق نفسه.
+        val re = Regex("src=\\S+ dst=(\\S+) sport=$port dport=(\\d+)")
         for (line in dump.lineSequence()) {
+            if (!line.contains(" tcp ")) continue
             val m = re.find(line) ?: continue
             val h = m.groupValues[1]
             val p = m.groupValues[2].toIntOrNull() ?: continue
-            if (h.isNotEmpty() && p in 1..65535) return h to p
+            if (h.startsWith("127.") || p == PORT) continue   // اتصال الموزّع نفسه
+            if (p in 1..65535) return h to p
         }
         return null
     }
