@@ -8,17 +8,95 @@ object RootTools {
     private val hostRe = Regex("[A-Za-z0-9.-]{1,253}")
     private val modes = setOf("off", "opportunistic", "hostname")
 
-    fun su(cmd: String): Pair<Int, String> = try {
+    /** آخر نتيجة معروفة لطلب صلاحية الجذر (null = لم تُفحص بعد). */
+    @Volatile
+    var lastGranted: Boolean? = null
+        private set
+
+    /**
+     * تنفيذ أمر بصلاحية الجذر.
+     *
+     * ملاحظات مهمة (سبب إصلاح هذا الملف):
+     * - القراءة من مخرجات العملية تجري في خيط منفصل، لأن `readText()` يحجب
+     *   حتى إغلاق المخرج؛ فإن انتظر su موافقة المستخدم على نافذة Magisk
+     *   يبقى النداء معلّقاً إلى الأبد ولا تُطبَّق المهلة إطلاقاً.
+     * - المهلة 20 ثانية (كانت 8) لأن أول نداء يفتح نافذة السماح وينتظر
+     *   ضغط المستخدم؛ المهلة القصيرة كانت تقتل الطلب وتُظهر «الروت غير متاح»
+     *   رغم أن الجهاز مروّت.
+     */
+    fun su(cmd: String, timeoutSec: Long = 20): Pair<Int, String> = try {
         val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
-        val out = p.inputStream.bufferedReader().readText()
-        if (!p.waitFor(8, TimeUnit.SECONDS)) {
-            p.destroy()
-            -1 to out
-        } else {
-            p.exitValue() to out
+        val sb = StringBuilder()
+        val reader = Thread {
+            try {
+                p.inputStream.bufferedReader().use { r ->
+                    val buf = CharArray(4096)
+                    while (true) {
+                        val n = r.read(buf)
+                        if (n < 0) break
+                        sb.append(buf, 0, n)
+                    }
+                }
+            } catch (e: Exception) {
+            }
         }
+        reader.isDaemon = true
+        reader.start()
+        val finished = p.waitFor(timeoutSec, TimeUnit.SECONDS)
+        if (!finished) {
+            try { p.destroy() } catch (e: Exception) {}
+        }
+        try { reader.join(1500) } catch (e: Exception) {}
+        val code = try { if (finished) p.exitValue() else -1 } catch (e: Exception) { -1 }
+        code to sb.toString()
     } catch (e: Exception) {
         -1 to ""
+    }
+
+    /** هل الجهاز مروّت والصلاحية ممنوحة؟ (نداء سريع — من خيط خلفي فقط). */
+    fun isRooted(): Boolean {
+        val (code, out) = su("id -u", 20)
+        val ok = code == 0 && out.trim().contains("0")
+        lastGranted = ok
+        return ok
+    }
+
+    /**
+     * طلب صلاحية الجذر صراحةً من مدير الروت (Magisk / KernelSU / SuperSU).
+     * أول نداء يفتح نافذة «السماح/الرفض»؛ لذلك يجب نداؤها من خيط خلفي
+     * (Dispatchers.IO) لا من خيط الواجهة، وبمهلة أطول تنتظر تفاعل المستخدم.
+     */
+    fun requestRoot(): Boolean {
+        val ok = try {
+            val p = ProcessBuilder("su", "-c", "id -u").redirectErrorStream(true).start()
+            val sb = StringBuilder()
+            val reader = Thread {
+                try {
+                    p.inputStream.bufferedReader().use { r ->
+                        val buf = CharArray(1024)
+                        while (true) {
+                            val n = r.read(buf)
+                            if (n < 0) break
+                            sb.append(buf, 0, n)
+                        }
+                    }
+                } catch (e: Exception) {
+                }
+            }
+            reader.isDaemon = true
+            reader.start()
+            val finished = p.waitFor(60, TimeUnit.SECONDS)
+            if (!finished) {
+                try { p.destroy() } catch (e: Exception) {}
+            }
+            try { reader.join(1500) } catch (e: Exception) {}
+            val code = try { if (finished) p.exitValue() else -1 } catch (e: Exception) { -1 }
+            code == 0 && sb.toString().trim().contains("0")
+        } catch (e: Exception) {
+            false
+        }
+        lastGranted = ok
+        return ok
     }
 
     fun getIfaceMtu(iface: String): Int? {

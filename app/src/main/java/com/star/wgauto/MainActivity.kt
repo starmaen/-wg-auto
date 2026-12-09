@@ -2517,6 +2517,58 @@ fun <T> Picker(label: String, current: String, options: List<Pair<T, String>>, o
     }
 }
 
+/**
+ * مؤشر صلاحية الروت العام: يظهر دائماً في الإعدادات، ويفحص الصلاحية على خيط
+ * خلفي (أول نداء su يفتح نافذة Magisk/KernelSU وينتظر ضغط المستخدم)، ويوفّر
+ * زراً صريحاً لطلب الصلاحية — لأن التطبيق كان يستخدم su بلا أي طلب ظاهر.
+ */
+@Composable
+fun RootStatusCard() {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var state by remember { mutableStateOf<Boolean?>(null) }
+    var busy by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        state = withContext(kotlinx.coroutines.Dispatchers.IO) { RootTools.isRooted() }
+    }
+
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("🔐 صلاحية الروت", fontWeight = FontWeight.Bold)
+            Text(
+                when {
+                    busy -> "⏳ جارٍ طلب الصلاحية… اسمح للتطبيق في نافذة Magisk/KernelSU"
+                    state == true -> "✅ ممنوحة — ميزات الروت (الدمج، MTU، قاطع الطوارئ) تعمل"
+                    state == false -> "🔴 غير ممنوحة — اضغط الزر واسمح لـ WG Auto في Magisk/KernelSU"
+                    else -> "⚪ لم تُفحص بعد"
+                },
+                fontSize = 12.sp
+            )
+            OutlinedButton(
+                enabled = !busy,
+                onClick = {
+                    busy = true
+                    scope.launch {
+                        val ok = withContext(kotlinx.coroutines.Dispatchers.IO) { RootTools.requestRoot() }
+                        state = ok
+                        busy = false
+                        Toast.makeText(
+                            ctx,
+                            if (ok) "✅ مُنحت صلاحية الروت"
+                            else "لم تُمنح — افتح Magisk/KernelSU وامنح WG Auto صلاحية الجذر",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(if (state == true) "إعادة فحص صلاحية الروت" else "طلب صلاحية الروت الآن")
+            }
+        }
+    }
+}
+
 @Composable
 fun SettingsTab(app: WgApp, a: Actions) {
     val s by app.store.settings.collectAsState()
@@ -2558,7 +2610,9 @@ fun SettingsTab(app: WgApp, a: Actions) {
             listOf(0 to "إيقاف", 15 to "كل 15 دقيقة", 30 to "كل 30 دقيقة", 60 to "كل 60 دقيقة", 120 to "كل 120 دقيقة")
         ) { v -> upd { it.copy(periodMin = v) } }
 
-        Text("متقدم", fontWeight = FontWeight.Bold)
+                Text("متقدم", fontWeight = FontWeight.Bold)
+        // مؤشر صلاحية الروت العام: يظهر دائماً ويطلب الصلاحية صراحةً عند الحاجة
+        RootStatusCard()
         SwitchRow("استخدام الروت لفحص MTU (su)", s.useRoot) { v -> upd { it.copy(useRoot = v) } }
         SwitchRow("تثبيت القيم المثلى بالروت", s.applyRoot) { v ->
             upd { it.copy(applyRoot = v) }
