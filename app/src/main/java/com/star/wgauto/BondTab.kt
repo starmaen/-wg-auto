@@ -38,7 +38,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun BondTab(app: WgApp) {
     val ctx = LocalContext.current
-        val st by BondEngine.state.collectAsState()
+    val st by BondEngine.state.collectAsState()
     val enabled = st.mode != "off"
     val scope = rememberCoroutineScope()
     // null = جارٍ الفحص، true = الصلاحية ممنوحة، false = مرفوضة/غير متاحة
@@ -77,7 +77,7 @@ fun BondTab(app: WgApp) {
             )
             Switch(
                 checked = enabled,
-                                onCheckedChange = { want ->
+                onCheckedChange = { want ->
                     app.store.prefPut("bondEnabled", if (want) "1" else "0")
                     if (want) {
                         // الفحص على خيط خلفي: أول نداء su يفتح نافذة Magisk وينتظر
@@ -101,7 +101,7 @@ fun BondTab(app: WgApp) {
                     } else {
                         BondService.stop(ctx)
                     }
-                                }
+                }
             )
         }
 
@@ -202,110 +202,6 @@ fun BondTab(app: WgApp) {
                 Text("• أولوية النفق: مع أي نفق (WireGuard/OpenVPN/Xray أو VPN خارجي) يتوقف مؤقتاً ولا يعطّله أبداً.", style = MaterialTheme.typography.bodySmall)
                 Text("• اتصالات النظام وDNS والعناوين المحلية (الراوتر وغيره) تُستثنى حفاظاً على الاستقرار.", style = MaterialTheme.typography.bodySmall)
                 Text("• يستهلك بيانات الجوال بحسب وزنه — راقب الباقة إن كان وزن البيانات مرتفعاً.", style = MaterialTheme.typography.bodySmall)
-            }
-        }
-    }
-}
-
-/**
- * بطاقة صلاحية الروت العامة — تُستدعى من تبويب الإعدادات (ومن أي مكان) لتكون
- * حالة الروت ظاهرة دائماً في التطبيق كله، مع زر طلب صريح يفتح نافذة
- * Magisk/KernelSU. الفحص والطلب يجريان على خيط خلفي (Dispatchers.IO) دائماً.
- */
-@Composable
-fun RootStatusCard() {
-    val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var state by remember { mutableStateOf<Boolean?>(RootTools.lastGranted) }
-    var busy by remember { mutableStateOf(false) }
-
-    LaunchedEffect(Unit) {
-        if (state == null) state = withContext(Dispatchers.IO) { RootTools.isRooted() }
-    }
-
-    ElevatedCard(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("🔐 صلاحية الروت", style = MaterialTheme.typography.titleMedium)
-            Text(
-                when {
-                    busy -> "⏳ جارٍ طلب الصلاحية… اسمح للتطبيق في نافذة Magisk/KernelSU"
-                    state == true -> "✅ ممنوحة — كل ميزات الروت تعمل (الدمج، MTU، DNS، قاطع الطوارئ)"
-                    state == false -> "🔴 غير ممنوحة — اضغط الزر واسمح لـ WG Auto في Magisk/KernelSU"
-                    else -> "⚪ لم تُفحص بعد"
-                },
-                style = MaterialTheme.typography.bodySmall
-            )
-            OutlinedButton(
-                enabled = !busy,
-                onClick = {
-                    busy = true
-                    scope.launch {
-                        val ok = withContext(Dispatchers.IO) { RootTools.requestRoot() }
-                        state = ok
-                        busy = false
-                        Toast.makeText(
-                            ctx,
-                            if (ok) "✅ مُنحت صلاحية الروت"
-                            else "لم تُمنح — افتح Magisk/KernelSU وامنح WG Auto صلاحية الجذر",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                },
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(if (state == true) "إعادة فحص صلاحية الروت" else "طلب صلاحية الروت الآن")
-            }
-        }
-    }
-}
-
-/**
- * بطاقة صلاحية الروت العامة — تُستدعى من تبويب الإعدادات (ومن أي تبويب آخر).
- * تعرض الحالة الحقيقية وتطلب الصلاحية صراحةً على خيط خلفي بمهلة كافية،
- * لأن أول نداء su يفتح نافذة Magisk/KernelSU وينتظر ضغط المستخدم.
- */
-@Composable
-fun RootStatusCard() {
-    val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var granted by remember { mutableStateOf<Boolean?>(null) }
-    var busy by remember { mutableStateOf(false) }
-
-    LaunchedEffect(Unit) {
-        granted = withContext(Dispatchers.IO) { RootTools.isRooted() }
-    }
-
-    ElevatedCard(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("🔐 صلاحية الروت", style = MaterialTheme.typography.titleMedium)
-            Text(
-                when {
-                    busy -> "⏳ جارٍ طلب الصلاحية… اسمح للتطبيق في نافذة Magisk/KernelSU"
-                    granted == true -> "✅ ممنوحة — كل ميزات الروت تعمل (الدمج، MTU، Kill Switch، Private DNS)"
-                    granted == false -> "🔴 غير ممنوحة — اضغط الزر واسمح لـ WG Auto في Magisk/KernelSU"
-                    else -> "⚪ لم تُفحص بعد"
-                },
-                style = MaterialTheme.typography.bodySmall
-            )
-            OutlinedButton(
-                enabled = !busy,
-                onClick = {
-                    busy = true
-                    scope.launch {
-                        val ok = withContext(Dispatchers.IO) { RootTools.requestRoot() }
-                        granted = ok
-                        busy = false
-                        Toast.makeText(
-                            ctx,
-                            if (ok) "✅ مُنحت صلاحية الروت"
-                            else "لم تُمنح — افتح Magisk/KernelSU وامنح WG Auto صلاحية الجذر",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                },
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(if (granted == true) "إعادة فحص صلاحية الروت" else "طلب صلاحية الروت الآن")
             }
         }
     }
