@@ -619,7 +619,7 @@ fun LicenseGate(app: WgApp, content: @Composable () -> Unit) {
 fun Root(app: WgApp, a: Actions) {
     var tab by remember { mutableIntStateOf(0) }
     val titles = listOf(
-        "🏠 الرئيسية", "📄 الكونفيجات", "🌍 VPN", "🚀 سيرفرات", "🛡️ DNS", "⚙️ الإعدادات"
+        "🏠 الرئيسية", "📄 الكونفيجات", "🌍 VPN", "🚀 سيرفرات", "🔗 الدمج", "🛡️ DNS", "⚙️ الإعدادات"
     )
     Surface(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().systemBarsPadding()) {
@@ -642,7 +642,8 @@ fun Root(app: WgApp, a: Actions) {
                 1 -> ConfigsTab(app, a)
                 2 -> OvpnTab(app, a)
                 3 -> ExtraServersTab(app, a)
-                4 -> DnsTab(app)
+                4 -> BondTab(app)
+                5 -> DnsTab(app)
                 else -> SettingsTab(app, a)
             }
         }

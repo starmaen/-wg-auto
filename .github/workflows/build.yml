@@ -3,6 +3,7 @@ name: Build APK
 on:
   push:
     branches: [ main, master ]
+  pull_request:
   workflow_dispatch:
 
 jobs:
@@ -42,11 +43,13 @@ jobs:
 
       # رابط مباشر ثابت للتحميل (أنسب للهاتف والحظر الجغرافي من صفحة Artifacts)
       - name: Clear old rolling asset
+        if: github.event_name != 'pull_request'
         run: gh release delete-asset latest app-debug.apk --yes 2>/dev/null || true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish rolling release
+        if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
