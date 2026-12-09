@@ -7,7 +7,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 
 /**
- * سكربت الإقلاع التلقائي: بعد تشغيل الهاتف يعيد خدمة المراقبة،
+ * سكربت الإقلاع التلقائي: بعد تشغيل الهاتف يعيد خدمة المراقبة وخدمة الدمج،
  * وحارسها يحيي نفق OpenVPN خلال دقيقة إن كان مطلوباً قبل الإطفاء.
  * (أندرويد 12+ يمنع بدء خدمة أمامية من الخلفية: نحاول أولاً،
  * وإن مُنعنا نترك إشعاراً بضغطة واحدة تستعيد كل شيء.)
@@ -27,9 +27,20 @@ class BootReceiver : BroadcastReceiver() {
         } catch (e: Exception) {
             true
         }
-        if (!wantOvpn && !wantScan) return
+        // خدمة الدمج مستقلة: تعود للعمل مع الإقلاع إن كان مفتاحها مفعّلاً
+        val wantBond = try {
+            store.prefGet("bondEnabled") == "1"
+        } catch (e: Exception) {
+            false
+        }
+        if (!wantOvpn && !wantScan && !wantBond) return
         try {
-            ContextCompat.startForegroundService(app, Intent(app, AutoService::class.java))
+            if (wantOvpn || wantScan) {
+                ContextCompat.startForegroundService(app, Intent(app, AutoService::class.java))
+            }
+            if (wantBond) {
+                ContextCompat.startForegroundService(app, Intent(app, BondService::class.java))
+            }
         } catch (e: Exception) {
             // أندرويد 12+: البدء من الخلفية ممنوع — إشعار استعادة بضغطة
             try {
