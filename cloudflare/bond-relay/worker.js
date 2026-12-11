@@ -168,8 +168,28 @@ export default {
   async fetch(req, env) {
     const url = new URL(req.url);
 
+    // فحص صحة العامل — افتحه من المتصفح بعد النشر:
+    // https://<اسم-العامل>.<اسمك>.workers.dev/health
     if (url.pathname === "/health") {
-      return Response.json({ ok: true, svc: "wgauto-bond-relay" });
+      return Response.json({
+        ok: true,
+        svc: "wgauto-bond-relay",
+        tokenSet: !!(env.BOND_TOKEN || ""),
+        ws: "/m"
+      });
+    }
+
+    // صفحة تعريف بسيطة على الجذر (بدل 404) تسهّل التحقق من نجاح النشر.
+    if (url.pathname === "/" || url.pathname === "") {
+      return Response.json({
+        svc: "wgauto-bond-relay",
+        ok: true,
+        usage: {
+          health: "/health",
+          channel: "/m (WebSocket + X-Bond-Token أو ?t=الرمز)"
+        },
+        tokenSet: !!(env.BOND_TOKEN || "")
+      });
     }
 
     if (url.pathname === "/m") {
@@ -180,7 +200,8 @@ export default {
           { status: 500 }
         );
       }
-      const given = req.headers.get("X-Bond-Token") || "";
+      // الترويسة أولاً (هذا ما يرسله التطبيق)، ثم ?t= كبديل للاختبار من المتصفح.
+      const given = req.headers.get("X-Bond-Token") || url.searchParams.get("t") || "";
       if (given !== token) {
         return Response.json({ error: "رمز وصول غير صحيح" }, { status: 403 });
       }

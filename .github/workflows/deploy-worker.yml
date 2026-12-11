@@ -1,0 +1,56 @@
+name: Deploy Bond Relay Worker
+
+# نشر عامل المُرحّل (cloudflare/bond-relay) على Cloudflare Workers.
+# لا يعمل تلقائياً مع كل push — يدوي فقط (Run workflow) حتى لا يفشل بلا أسرار.
+#
+# المطلوب مرة واحدة في: Settings → Secrets and variables → Actions
+#   CLOUDFLARE_API_TOKEN   (Workers Scripts:Edit)
+#   CLOUDFLARE_ACCOUNT_ID  (من لوحة Cloudflare → Workers & Pages → Account ID)
+# ثم: Settings → Variables → Actions → BOND_TOKEN (اختياري، لضبط السرّ تلقائياً)
+
+on:
+  workflow_dispatch:
+    inputs:
+      set_secret:
+        description: "اضبط BOND_TOKEN من متغيّر المستودع (إن كان موجوداً)"
+        type: boolean
+        default: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloudflare/bond-relay
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: التحقق من وجود الأسرار
+        run: |
+          if [ -z "${{ secrets.CLOUDFLARE_API_TOKEN }}" ]; then
+            echo "::error::أضف CLOUDFLARE_API_TOKEN في Settings → Secrets and variables → Actions"
+            exit 1
+          fi
+
+      - name: فحص الإعداد والكود بلا نشر (dry-run)
+        run: npx --yes wrangler@3 deploy --dry-run --outdir=dist
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      - name: نشر العامل
+        run: npx --yes wrangler@3 deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      - name: ضبط BOND_TOKEN (اختياري)
+        if: ${{ inputs.set_secret && vars.BOND_TOKEN != '' }}
+        run: echo "${{ vars.BOND_TOKEN }}" | npx --yes wrangler@3 secret put BOND_TOKEN
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
