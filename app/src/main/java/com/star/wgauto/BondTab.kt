@@ -15,6 +15,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -44,6 +45,10 @@ fun BondTab(app: WgApp) {
     // null = جارٍ الفحص، true = الصلاحية ممنوحة، false = مرفوضة/غير متاحة
     var rootState by remember { mutableStateOf<Boolean?>(null) }
     var rootBusy by remember { mutableStateOf(false) }
+    // إعدادات الدمج المُشفَّر عبر مُرحّل كلود فلاير (محفوظة فوراً عند الكتابة)
+    var cfOn by remember { mutableStateOf(app.store.prefGet("cfRelay") == "1") }
+    var cfUrl by remember { mutableStateOf(app.store.prefGet("cfRelayUrl") ?: "") }
+    var cfToken by remember { mutableStateOf(app.store.prefGet("cfRelayToken") ?: "") }
 
     // فحص صلاحية الروت مرة عند فتح التبويب — على خيط خلفي دائماً،
     // لأن أول نداء su يفتح نافذة Magisk وينتظر ضغط المستخدم.
@@ -191,6 +196,66 @@ fun BondTab(app: WgApp) {
             )
         }
 
+        // الدمج المُشفَّر عبر مُرحّل كلود فلاير (بلا VPS وبلا اشتراك)
+        ElevatedCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("🔐 الدمج المُشفَّر (Cloudflare)", style = MaterialTheme.typography.titleMedium)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        if (cfOn) "القنوات المُشفَّرة مفعّلة" else "معطّل — الاتصالات تخرج مباشرة",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Switch(
+                        checked = cfOn,
+                        onCheckedChange = { v ->
+                            cfOn = v
+                            app.store.prefPut("cfRelay", if (v) "1" else "0")
+                        }
+                    )
+                }
+                OutlinedTextField(
+                    value = cfUrl,
+                    onValueChange = {
+                        cfUrl = it
+                        app.store.prefPut("cfRelayUrl", it)
+                    },
+                    label = { Text("رابط المُرحّل (عنوان الـ Worker)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = cfToken,
+                    onValueChange = {
+                        cfToken = it
+                        app.store.prefPut("cfRelayToken", it)
+                    },
+                    label = { Text("رمز الوصول (BOND_TOKEN)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (st.cfMsg.isNotEmpty()) {
+                    Text(st.cfMsg, style = MaterialTheme.typography.bodySmall)
+                }
+                if (st.cfStreams > 0) {
+                    Text(
+                        "تدفّقات تمرّ الآن عبر القنوات المُشفَّرة: ${st.cfStreams}",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                Text(
+                    "كيف يعمل: كل اتصال جديد يُفضَّل عبر قناة TLS مُشفَّرة إلى حافة كلود فلاير (خروج IP الحافة)، " +
+                        "وقناة لكل شبكة ⇐ تجميع عبر الواي فاي والبيانات معاً. عند فشل القناة يُجرّب الاتصال المباشر " +
+                        "تلقائياً على نفس الشبكة فلا ينقطع شيء. أثناء نفق كامل تُوقَف القنوات تلقائياً (لا تجاوز للنفق)، " +
+                        "وفي وضع النفق المقسّم يعمل الدمج فعلاً مع النفق.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
+
         // شرح صادق لما يفعله الدمج فعلاً
         ElevatedCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -199,7 +264,7 @@ fun BondTab(app: WgApp) {
                 Text("• عند فشل الاتصال عبر شبكة يجرب الأخرى تلقائياً — تجاوز فوري للانقطاع.", style = MaterialTheme.typography.bodySmall)
                 Text("• يجمّع السرعة عبر الاتصالات المتزامنة (تصفح/تحميلات متعددة). سرعة اتصال واحد تبقى بسرعة شبكته — تجميع الحزمة الواحدة يتطلب MPTCP على الطرفين.", style = MaterialTheme.typography.bodySmall)
                 Text("• TCP/IPv4 فقط يُوزَّع؛ UDP وIPv6 يتبعان الشبكة الافتراضية كما هي.", style = MaterialTheme.typography.bodySmall)
-                Text("• أولوية النفق: مع أي نفق (WireGuard/OpenVPN/Xray أو VPN خارجي) يتوقف مؤقتاً ولا يعطّله أبداً.", style = MaterialTheme.typography.bodySmall)
+                Text("• النفق أولاً: نفق كامل (0.0.0.0/0) ⇐ يتوقف الدمج مؤقتاً ويستأنف تلقائياً؛ نفق مقسّم (AllowedIPs جزئي) ⇐ يستمر الدمج لبقية الوجهات أثناء عمل النفق.", style = MaterialTheme.typography.bodySmall)
                 Text("• اتصالات النظام وDNS والعناوين المحلية (الراوتر وغيره) تُستثنى حفاظاً على الاستقرار.", style = MaterialTheme.typography.bodySmall)
                 Text("• يستهلك بيانات الجوال بحسب وزنه — راقب الباقة إن كان وزن البيانات مرتفعاً.", style = MaterialTheme.typography.bodySmall)
             }

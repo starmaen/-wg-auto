@@ -131,6 +131,8 @@ class OvpnEngine(ctx: Context, private val store: Store) {
         server: OvpnServer, configText: String,
         authUser: String? = null, authPass: String? = null
     ): String {
+        // تنسيق لحظي مع الدمج: نزيل قواعده قبل رفع النفق (يمنع النافذة السوداء)
+        BondEngine.notifyTunnel("ovpn", true)
         return try {
             OpenVpnApi.startVpn(
                 appCtx, configText, "WG Auto • ${server.host}",
@@ -164,6 +166,8 @@ class OvpnEngine(ctx: Context, private val store: Store) {
     fun stop(): String {
         val hadKey = store.prefGet("ovpnActive")?.isNotEmpty() == true
         store.prefPut("ovpnActive", null)
+        // تنسيق لحظي: نعيد الدمج فور إيقاف النفق بدل انتظار دورة الاستطلاع
+        BondEngine.notifyTunnel("ovpn", false)
         val wasUp = isUp()
         state.value = OvpnState(statusText = if (wasUp || hadKey) "تم الفصل" else "")
         // إن لم يكن يعمل أصلاً: لا نوقظ الخدمة عبثاً.

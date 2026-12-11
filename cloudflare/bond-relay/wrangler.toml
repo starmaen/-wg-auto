@@ -1,0 +1,9 @@
+name = "wgauto-bond-relay"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+# ملاحظات:
+# - BOND_TOKEN يُضبط كـ Secret من لوحة Cloudflare:
+#   Workers & Pages → wgauto-bond-relay → Settings → Variables → Secret → BOND_TOKEN
+#   أو عبر CLI: wrangler secret put BOND_TOKEN
+# - لا تضع الرمز في [vars] (يكون مكشوفاً).

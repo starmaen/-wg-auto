@@ -459,8 +459,11 @@ class Engine(ctx: Context, private val store: Store) {
         lastNetLabel = networkLabel()
         status.value = Status(running = true, busy = true, message = "جارٍ الفحص الشامل…")
         log("▶ بدء التشغيل: فحص شامل لكل الكونفيجات المفعّلة")
-        if (store.settings.value.killSwitch) {
-            scope.launch {
+        scope.launch {
+            // تنسيق لحظي مع الدمج: نزيل قواعده فوراً وقبل القاطع — يمنع النافذة السوداء
+            // التي كانت تعلّق تطبيقات المستخدم حتى 5 ثوانٍ عند كل بدء نفق.
+            BondEngine.notifyTunnel("wg", true)
+            if (store.settings.value.killSwitch) {
                 if (RootTools.killSwitchEnable()) {
                     killSwitchApplied = true
                     status.update { it.copy(killSwitchOn = true) }
@@ -482,6 +485,7 @@ class Engine(ctx: Context, private val store: Store) {
      */
     fun stop() {
         down()
+        BondEngine.notifyTunnel("wg", false)
         if (killSwitchApplied) {
             RootTools.killSwitchDisable()
             killSwitchApplied = false
@@ -510,6 +514,7 @@ class Engine(ctx: Context, private val store: Store) {
     /** إغلاق فوري من الواجهة؛ التنظيف الكامل (الروت، DNS) يتابع في الخلفية بلا انتظار. */
     fun shutdownAll(onDone: () -> Unit) {
         down()
+        BondEngine.notifyTunnel("wg", false)
         if (killSwitchApplied || RootTools.killSwitchActive()) {
             RootTools.killSwitchDisable()
             killSwitchApplied = false
@@ -1580,7 +1585,47 @@ class Engine(ctx: Context, private val store: Store) {
                 } }
             }
         }
+        // تنسيق لحظي مع الدمج: نفق مقسّم → يستمر الدمج باستثناء وجهاته؛ نفق كامل → يُوقف فوراً
+        BondEngine.notifyTunnel("wg", true, splitAllowedIPv4())
         healthFails = 0
+    }
+
+    /**
+     * CIDRs النفق المقسّم الحالي: null = لا نفق الآن؛ فارغة = نفق كامل (0.0.0.0/0)؛
+     * قائمة = نفق مقسّم يُسمح للدمج أن يستمر لبقية الوجهات أثناء عمله.
+     */
+    fun splitAllowedIPv4(): List<String>? {
+        if (!status.value.connected && !tunnelIsUp()) return null
+        val id = status.value.activeConfigId ?: return null
+        val text = store.configs.value.firstOrNull { it.id == id }?.text ?: return null
+        return splitCidrsOf(text)
+    }
+
+    /**
+     * استخراج AllowedIPs IPv4 من نص كونفيج بصيغة آمنة (لإدراجها لاحقاً في iptables):
+     * أي وجهة 0.0.0.0/0 أو ::/0 تعني نفقاً كاملاً → قائمة فارغة؛ ما لا يطابق الصيغة يُتجاهل.
+     */
+    fun splitCidrsOf(text: String): List<String> {
+        val cidrs = mutableListOf<String>()
+        var full = false
+        val v4 = Regex("""^\d{1,3}(\.\d{1,3}){3}/\d{1,2}$""")
+        for (raw in text.lineSequence()) {
+            val line = raw.trim()
+            if (!line.startsWith("AllowedIPs", ignoreCase = true)) continue
+            val rhs = line.substringAfter('=', "")
+            for (tok in rhs.split(',')) {
+                val t = tok.trim()
+                if (t.isEmpty()) continue
+                if (t == "0.0.0.0/0" || t == "::/0") { full = true; continue }
+                if (!v4.matches(t)) continue
+                val octets = t.substringBefore('/').split('.')
+                val pfx = t.substringAfter('/').toIntOrNull()
+                if (pfx != null && pfx in 1..32 && octets.size == 4 &&
+                    octets.all { o -> o.toIntOrNull() in 0..255 }
+                ) cidrs += t
+            }
+        }
+        return if (full) emptyList() else cidrs.distinct()
     }
 
     private suspend fun selectAndConnect(reason: String, allowFast: Boolean) {

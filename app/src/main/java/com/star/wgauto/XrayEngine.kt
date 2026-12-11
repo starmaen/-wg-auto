@@ -37,6 +37,8 @@ object XrayEngine {
             return msg
         }
         state.value = XrayState(connecting = true, id = s.id, title = s.title)
+        // تنسيق لحظي مع الدمج: نزيل قواعده قبل رفع النفق (يمنع النافذة السوداء)
+        BondEngine.notifyTunnel("xray", true)
         return try {
             val i = Intent(ctx, XrayVpnService::class.java).apply {
                 action = XrayVpnService.ACTION_START
@@ -61,6 +63,8 @@ object XrayEngine {
         } catch (e: Exception) {
         }
         state.value = XrayState()
+        // تنسيق لحظي: نعيد الدمج فور إيقاف النفق بدل انتظار دورة الاستطلاع
+        BondEngine.notifyTunnel("xray", false)
     }
 
     fun isUp(): Boolean = state.value.running || state.value.connecting

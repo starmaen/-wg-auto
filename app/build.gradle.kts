@@ -79,4 +79,6 @@ dependencies {
     implementation("androidx.compose.animation:animation-core")
     implementation("androidx.compose.material3:material3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    // عميل WebSocket لقنوات الدمج المُشفَّرة عبر مُرحّل كلود فلاير (SmartBond Relay)
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }

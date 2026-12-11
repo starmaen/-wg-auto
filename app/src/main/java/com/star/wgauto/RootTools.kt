@@ -144,6 +144,9 @@ object RootTools {
             "iptables -N $CHAIN 2>/dev/null",
             "iptables -A $CHAIN -o lo -j RETURN",
             "iptables -A $CHAIN -o tun+ -j RETURN",
+            // مخرجات تطبيقنا: أنفاقنا (WG/OpenVPN/Xray) وقنوات الدمج المُشفَّرة — بدونها
+            // يقطع القاطع مصافحة نفقة نفسه فتحرم كل المحركات (وكانت تُفقد الدمج المُشفَّر مخرجاته)
+            "iptables -A $CHAIN -m owner --uid-owner ${android.os.Process.myUid()} -j RETURN",
             "iptables -A $CHAIN -p udp --dport 53 -j RETURN",   // يسمح بحلّ الأسماء أثناء التبديل بين الكونفيجات
             "iptables -A $CHAIN -j DROP",
             "iptables -I OUTPUT 1 -j $CHAIN"
