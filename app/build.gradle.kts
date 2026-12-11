@@ -80,5 +80,8 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     // عميل WebSocket لقنوات الدمج المُشفَّرة عبر مُرحّل كلود فلاير (SmartBond Relay)
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // قناة التوصيل (CfRelay): okhttp مضمّن داخل app/libs بدل Maven Central —
+    // تجنّباً لخطأ 429 Too Many Requests الذي أفشل بناء CI (المكتبة + okio مطابقتان لإصدار 4.12.0/3.6.0)
+    implementation(files("libs/okhttp-4.12.0.jar"))
+    implementation(files("libs/okio-jvm-3.6.0.jar"))
 }

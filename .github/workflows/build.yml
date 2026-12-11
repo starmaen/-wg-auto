@@ -32,7 +32,14 @@ jobs:
           ls -lh app/libs/libv2ray.aar
 
       - name: Build debug APK
-        run: gradle assembleDebug --stacktrace
+        run: |
+          # إعادة المحاولة تلقائياً عند ازدحام Maven Central (429 Too Many Requests)
+          for i in 1 2 3; do
+            gradle assembleDebug --stacktrace && exit 0
+            echo "المحاولة $i فشلت — إعادة المحاولة بعد 45 ثانية..."
+            sleep 45
+          done
+          exit 1
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
