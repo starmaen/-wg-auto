@@ -7,6 +7,9 @@ name: Deploy Bond Relay Worker
 #   CLOUDFLARE_API_TOKEN   (Workers Scripts:Edit)
 #   CLOUDFLARE_ACCOUNT_ID  (من لوحة Cloudflare → Workers & Pages → Account ID)
 # ثم: Settings → Variables → Actions → BOND_TOKEN (اختياري، لضبط السرّ تلقائياً)
+#
+# سلوك مقصود: إن غابت الأسرار يتخطّى النشر بنجاح (skipped) مع تحذير واضح،
+# بدل إفشال التشغيلة — لأن غياب السرّ إعدادٌ ناقص لا خطأ في الكود.
 
 on:
   workflow_dispatch:
@@ -30,27 +33,44 @@ jobs:
           node-version: "20"
 
       - name: التحقق من وجود الأسرار
+        id: check
         run: |
           if [ -z "${{ secrets.CLOUDFLARE_API_TOKEN }}" ]; then
-            echo "::error::أضف CLOUDFLARE_API_TOKEN في Settings → Secrets and variables → Actions"
-            exit 1
+            echo "::warning::CLOUDFLARE_API_TOKEN غير مضبوط — سيتم تخطّي النشر."
+            echo "::warning::أضفه من Settings → Secrets and variables → Actions ثم أعد التشغيل."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: فحص الإعداد والكود بلا نشر (dry-run)
+        if: steps.check.outputs.ready == 'true'
         run: npx --yes wrangler@3 deploy --dry-run --outdir=dist
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 
       - name: نشر العامل
+        if: steps.check.outputs.ready == 'true'
         run: npx --yes wrangler@3 deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 
       - name: ضبط BOND_TOKEN (اختياري)
-        if: ${{ inputs.set_secret && vars.BOND_TOKEN != '' }}
+        if: ${{ steps.check.outputs.ready == 'true' && inputs.set_secret && vars.BOND_TOKEN != '' }}
         run: echo "${{ vars.BOND_TOKEN }}" | npx --yes wrangler@3 secret put BOND_TOKEN
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      - name: ملخص النتيجة
+        if: always()
+        run: |
+          if [ "${{ steps.check.outputs.ready }}" = "true" ]; then
+            echo "### ✅ تمت محاولة النشر" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### ⏭️ تخطّي النشر — الأسرار غير مضبوطة" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "أضف \`CLOUDFLARE_API_TOKEN\` و\`CLOUDFLARE_ACCOUNT_ID\` في Settings → Secrets and variables → Actions." >> "$GITHUB_STEP_SUMMARY"
+          fi
