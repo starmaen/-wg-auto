@@ -64,6 +64,23 @@ npx wrangler secret put BOND_TOKEN   # يطلب إدخال الرمز
   تُبطئ أو تُقطع فيُجرّب التطبيق المباشر تلقائياً.
 - سياسة الاستخدام: المُرحّل للاستخدام الشخصي الخاص بك — لا تشارك الرابط والرمز.
 
+## حلّ المشاكل الشائعة (اقرأ هذا أولاً عند فشل النشر)
+
+| الرسالة | السبب | الحل |
+|---|---|---|
+| `Can't set compatibility date in the future: 2026-12-01` | `compatibility_date` في `wrangler.toml` كان تاريخاً مستقبلياً | **أُصلح في هذا الفرع**: صار `2024-09-23`. لا تضعه مستقبلياً أبداً |
+| `BOND_TOKEN غير مضبوط` (HTTP 500) | لم تُضف السرّ | Settings → Variables → **Secret** باسم `BOND_TOKEN` ثم Deploy |
+| `رمز وصول غير صحيح` (HTTP 403) | الرمز في التطبيق ≠ قيمة السرّ | انسخ نفس القيمة حرفياً في تبويب الدمج |
+| `هذه نقطة قناة WebSocket فقط` (HTTP 426) | فتحت `/m` من المتصفح | طبيعي — التطبيق وحده يفتح WebSocket. اختبر `/health` |
+| `Not found` (HTTP 404) | المسار خطأ | استخدم `/health` أو `/m` فقط |
+| التطبيق: `⚠ تعذّر فتح قناة …` | الرابط أو الرمز أو العامل غير منشور | افتح `/health` أولاً؛ يجب أن يظهر `"ok":true` و`"tokenSet":true` |
+
+**تحقق سريع قبل النشر بلا حساب:** `npx wrangler deploy --dry-run` داخل `cloudflare/bond-relay`.
+
+**نشر تلقائي من GitHub (اختياري):** أضف في المستودع → Settings → Secrets → Actions:
+`CLOUDFLARE_API_TOKEN` و`CLOUDFLARE_ACCOUNT_ID`، ثم شغّل يدوياً
+Actions → **Deploy Bond Relay Worker** → Run workflow.
+
 ## استبدال/إعادة استخدام
 
 - يمكنك إنشاء عامل مستقل تماماً (موصى به) — لا علاقة له بعامل `lionai-gateway`.
