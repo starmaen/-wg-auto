@@ -60,35 +60,35 @@ function serveChannel(ws) {
     }
   };
 
-  const drop = (id, why) => {
+  const drop = (id, why, expected) => {
     const st = streams.get(id);
-    if (!st) return;
+    if (!st || (expected && st !== expected)) return;
     streams.delete(id);
-    try { st.writer.abort(); } catch (_e) {}
-    try { st.sock.close(); } catch (_e) {}
+    try { Promise.resolve(st.writer.abort()).catch(() => {}); } catch (_e) {}
+    try { Promise.resolve(st.sock.close()).catch(() => {}); } catch (_e) {}
     send(id, FLAG_RST, enc.encode(String(why || "reset").slice(0, 120)));
   };
 
   // الوجهة ← العميل: ينتهي بإرسال FIN
-  const pumpRemote = async (id) => {
-    const st = streams.get(id);
-    if (!st) return;
+  const pumpRemote = async (id, st) => {
+    if (streams.get(id) !== st) return;
     try {
       const reader = st.sock.readable.getReader();
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
+        if (streams.get(id) !== st || closed) return;
         if (value && value.byteLength) {
           send(id, FLAG_DATA, value);
         }
       }
-      send(id, FLAG_FIN);
+      if (streams.get(id) === st) send(id, FLAG_FIN);
     } catch (e) {
-      drop(id, e && e.message ? e.message : "read");
+      drop(id, e && e.message ? e.message : "read", st);
     } finally {
-      try { st.writer.close(); } catch (_e) {}
-      try { st.sock.close(); } catch (_e) {}
-      streams.delete(id);
+      if (streams.get(id) === st) streams.delete(id);
+      try { Promise.resolve(st.writer.close()).catch(() => {}); } catch (_e) {}
+      try { Promise.resolve(st.sock.close()).catch(() => {}); } catch (_e) {}
     }
   };
 
@@ -117,11 +117,32 @@ function serveChannel(ws) {
         if (streams.size >= MAX_STREAMS) { send(id, FLAG_RST, enc.encode("full")); return; }
         const target = parseTarget(new TextDecoder().decode(payload));
         if (!target) { send(id, FLAG_RST, enc.encode("bad-target")); return; }
-        const sock = connect(target);
-        const st = { sock, writer: sock.writable.getWriter(), clientFin: false, queued: 0 };
+        let sock;
+        let writer;
+        try {
+          sock = connect(target);
+          writer = sock.writable.getWriter();
+        } catch (_e) {
+          if (sock) { try { Promise.resolve(sock.close()).catch(() => {}); } catch (_e2) {} }
+          send(id, FLAG_RST, enc.encode("connect"));
+          return;
+        }
+        const st = { sock, writer, clientFin: false, queued: 0 };
         streams.set(id, st);
-        send(id, FLAG_SYN | FLAG_ACK); // تأكيد فوري؛ الفشل الحقيقي يأتي كـRST بعد أول قراءة/كتابة
-        pumpRemote(id);
+        // ACK means the TCP socket is actually connected, not merely scheduled.
+        // Pending opens count toward MAX_STREAMS and may be reset/closed meanwhile.
+        try {
+          await sock.opened;
+        } catch (_e) {
+          drop(id, "connect", st);
+          return;
+        }
+        if (closed || streams.get(id) !== st) {
+          try { await sock.close(); } catch (_e) {}
+          return;
+        }
+        send(id, FLAG_SYN | FLAG_ACK);
+        pumpRemote(id, st);
         return;
       }
 
@@ -133,20 +154,20 @@ function serveChannel(ws) {
         // لا ننتظر (يُبطئ حدثاً واحداً فقط)، لكن نراقب التراكم ونلغي عند الحد
         st.writer.write(payload)
           .then(() => { st.queued -= payload.length; })
-          .catch(() => drop(id, "write"));
+          .catch(() => drop(id, "write", st));
         if (st.queued > MAX_QUEUED_PER_STREAM) {
-          drop(id, "slow-destination");
+          drop(id, "slow-destination", st);
           return;
         }
       }
       if (flags & FLAG_FIN && !st.clientFin) {
         st.clientFin = true;
-        try { await st.writer.close(); } catch (_e) { drop(id, "write-close"); return; }
+        try { await st.writer.close(); } catch (_e) { drop(id, "write-close", st); return; }
       }
       if (flags & FLAG_RST) {
         streams.delete(id);
-        try { st.writer.abort(); } catch (_e) {}
-        try { st.sock.close(); } catch (_e) {}
+        try { Promise.resolve(st.writer.abort()).catch(() => {}); } catch (_e) {}
+        try { Promise.resolve(st.sock.close()).catch(() => {}); } catch (_e) {}
       }
     } catch (e) {
       drop(id, e && e.message ? e.message : "err");
@@ -156,8 +177,8 @@ function serveChannel(ws) {
   ws.addEventListener("close", () => {
     closed = true;
     for (const [id, st] of streams) {
-      try { st.writer.abort(); } catch (_e) {}
-      try { st.sock.close(); } catch (_e) {}
+      try { Promise.resolve(st.writer.abort()).catch(() => {}); } catch (_e) {}
+      try { Promise.resolve(st.sock.close()).catch(() => {}); } catch (_e) {}
       streams.delete(id);
     }
   });

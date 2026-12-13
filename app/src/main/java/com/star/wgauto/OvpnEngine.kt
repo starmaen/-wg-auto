@@ -158,6 +158,7 @@ class OvpnEngine(ctx: Context, private val store: Store) {
             }
             "جارٍ الاتصال عبر ${server.host} داخل التطبيق…"
         } catch (e: Exception) {
+            BondEngine.notifyTunnel("ovpn", false)
             "تعذّر تشغيل OpenVPN: ${(e.message ?: "خطأ غير معروف").take(90)}"
         }
     }

@@ -27,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -64,9 +65,9 @@ fun BondTab(app: WgApp) {
     ) {
         Text("🔗 الدمج الذكي (SmartBond)", style = MaterialTheme.typography.titleLarge)
         Text(
-            "توزيع اتصالات تطبيقاتك بين الواي فاي وبيانات الجوال اتصالاً اتصالاً حسب قياس السرعة، " +
-                "مع تجاوز فوري إلى الشبكة الأخرى عند الفشل. يعمل بالروت بلا سيرفر خارجي، " +
-                "ويتوقف مؤقتاً تلقائياً عند تشغيل أي نفق VPN ثم يستأنف بعد إيقافه — بلا تعطيل أية ميزة.",
+            "توزيع اتصالات تطبيقاتك بين الواي فاي وبيانات الجوال اتصالاً اتصالاً، " +
+                "مع محاولة الشبكة الأخرى إذا فشل اتصال جديد. يعمل بالروت بلا سيرفر خارجي، " +
+                "وعند اكتشاف VPN يتوقف الدمج مؤقتاً ثم يحاول الاستئناف بعد إيقافه.",
             style = MaterialTheme.typography.bodyMedium
         )
 
@@ -160,14 +161,14 @@ fun BondTab(app: WgApp) {
                     Text(
                         "📶 واي فاي (${st.wifiIface}): " +
                             if (st.wifiRttMs >= 0) "${st.wifiRttMs}ms • الوزن ${st.wifiWeightPct}%"
-                            else "غير متاحة الآن"
+                            else "الكمون غير مقاس • حصة السعة المقدّرة ${st.wifiWeightPct}%"
                     )
                 }
                 if (st.cellIface.isNotEmpty()) {
                     Text(
                         "📡 بيانات الجوال (${st.cellIface}): " +
                             if (st.cellRttMs >= 0) "${st.cellRttMs}ms • الوزن ${100 - st.wifiWeightPct}%"
-                            else "غير متاحة الآن"
+                            else "الكمون غير مقاس • حصة السعة المقدّرة ${100 - st.wifiWeightPct}%"
                     )
                 }
                 if (st.mode == "running" || st.mode == "paused") {
@@ -191,7 +192,7 @@ fun BondTab(app: WgApp) {
                 modifier = Modifier.fillMaxWidth()
             )
             Text(
-                "توزيع الاتصالات الجديدة: واي فاي ${st.wifiWeightPct}% / بيانات ${100 - st.wifiWeightPct}%",
+                "حصة السعة المقدّرة: واي فاي ${st.wifiWeightPct}% / بيانات ${100 - st.wifiWeightPct}% (ليست نسبة توزيع مضمونة)",
                 style = MaterialTheme.typography.bodySmall
             )
         }
@@ -214,6 +215,7 @@ fun BondTab(app: WgApp) {
                         onCheckedChange = { v ->
                             cfOn = v
                             app.store.prefPut("cfRelay", if (v) "1" else "0")
+                            BondEngine.notifyRelaySettingsChanged()
                         }
                     )
                 }
@@ -222,6 +224,7 @@ fun BondTab(app: WgApp) {
                     onValueChange = {
                         cfUrl = it
                         app.store.prefPut("cfRelayUrl", it)
+                        BondEngine.notifyRelaySettingsChanged()
                     },
                     label = { Text("رابط المُرحّل (عنوان الـ Worker)") },
                     singleLine = true,
@@ -232,8 +235,10 @@ fun BondTab(app: WgApp) {
                     onValueChange = {
                         cfToken = it
                         app.store.prefPut("cfRelayToken", it)
+                        BondEngine.notifyRelaySettingsChanged()
                     },
                     label = { Text("رمز الوصول (BOND_TOKEN)") },
+                    visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -248,9 +253,9 @@ fun BondTab(app: WgApp) {
                 }
                 Text(
                     "كيف يعمل: كل اتصال جديد يُفضَّل عبر قناة TLS مُشفَّرة إلى حافة كلود فلاير (خروج IP الحافة)، " +
-                        "وقناة لكل شبكة ⇐ تجميع عبر الواي فاي والبيانات معاً. عند فشل القناة يُجرّب الاتصال المباشر " +
-                        "تلقائياً على نفس الشبكة فلا ينقطع شيء. أثناء نفق كامل تُوقَف القنوات تلقائياً (لا تجاوز للنفق)، " +
-                        "وفي وضع النفق المقسّم يعمل الدمج فعلاً مع النفق.",
+                        "وقناة لكل شبكة ⇐ توزيع الاتصالات المتوازية بين الواي فاي والبيانات. عند فشل القناة " +
+                        "يفشل الاتصال ولا يُجرّب المباشر تلقائياً. عند اكتشاف VPN تتوقف القنوات والدمج مؤقتاً، " +
+                        "بما في ذلك النفق المقسّم.",
                     style = MaterialTheme.typography.bodySmall
                 )
             }
@@ -260,11 +265,11 @@ fun BondTab(app: WgApp) {
         ElevatedCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("ما يفعله الدمج فعلاً:", style = MaterialTheme.typography.titleMedium)
-                Text("• يوزّع كل اتصال TCP جديد بين الشبكتين حسب قياس الكمون كل 20 ثانية (الأسرع وزن أعلى، بسقوف 15–85%).", style = MaterialTheme.typography.bodySmall)
-                Text("• عند فشل الاتصال عبر شبكة يجرب الأخرى تلقائياً — تجاوز فوري للانقطاع.", style = MaterialTheme.typography.bodySmall)
+                Text("• يوزّع اتصالات TCP بين الشبكتين بحسب الحمل والسعة المقدّرة من الاتصالات السابقة.", style = MaterialTheme.typography.bodySmall)
+                Text("• عند فشل اتصال جديد عبر شبكة قد يحاول الأخرى؛ الاتصالات القائمة لا تنتقل تلقائياً.", style = MaterialTheme.typography.bodySmall)
                 Text("• يجمّع السرعة عبر الاتصالات المتزامنة (تصفح/تحميلات متعددة). سرعة اتصال واحد تبقى بسرعة شبكته — تجميع الحزمة الواحدة يتطلب MPTCP على الطرفين.", style = MaterialTheme.typography.bodySmall)
                 Text("• TCP/IPv4 فقط يُوزَّع؛ UDP وIPv6 يتبعان الشبكة الافتراضية كما هي.", style = MaterialTheme.typography.bodySmall)
-                Text("• النفق أولاً: نفق كامل (0.0.0.0/0) ⇐ يتوقف الدمج مؤقتاً ويستأنف تلقائياً؛ نفق مقسّم (AllowedIPs جزئي) ⇐ يستمر الدمج لبقية الوجهات أثناء عمل النفق.", style = MaterialTheme.typography.bodySmall)
+                Text("• عند اكتشاف VPN، كاملاً أو مقسّماً، يتوقف الدمج مؤقتاً. لا يُعدّ ذلك ضماناً لمنع التسريب أثناء تغيّر حالة VPN.", style = MaterialTheme.typography.bodySmall)
                 Text("• اتصالات النظام وDNS والعناوين المحلية (الراوتر وغيره) تُستثنى حفاظاً على الاستقرار.", style = MaterialTheme.typography.bodySmall)
                 Text("• يستهلك بيانات الجوال بحسب وزنه — راقب الباقة إن كان وزن البيانات مرتفعاً.", style = MaterialTheme.typography.bodySmall)
             }

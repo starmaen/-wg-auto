@@ -32,6 +32,9 @@ jobs:
         with:
           node-version: "20"
 
+      - name: اختبار بروتوكول المُرحّل
+        run: node --test test/relay.test.cjs
+
       - name: التحقق من وجود الأسرار
         id: check
         run: |
