@@ -60,6 +60,7 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     // أحدث إصدار مؤكَّد على Maven Central (تحقّق منه المستخدم مباشرة، تاريخ النشر 2026-01-02):
     // https://central.sonatype.com/artifact/com.wireguard.android/tunnel/versions
     implementation("com.wireguard.android:tunnel:1.0.20260102")

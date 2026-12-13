@@ -459,10 +459,9 @@ class Engine(ctx: Context, private val store: Store) {
         lastNetLabel = networkLabel()
         status.value = Status(running = true, busy = true, message = "جارٍ الفحص الشامل…")
         log("▶ بدء التشغيل: فحص شامل لكل الكونفيجات المفعّلة")
+        // Announce before starting concurrent tunnel selection, not from a delayed coroutine.
+        BondEngine.notifyTunnel("wg", true)
         scope.launch {
-            // تنسيق لحظي مع الدمج: نزيل قواعده فوراً وقبل القاطع — يمنع النافذة السوداء
-            // التي كانت تعلّق تطبيقات المستخدم حتى 5 ثوانٍ عند كل بدء نفق.
-            BondEngine.notifyTunnel("wg", true)
             if (store.settings.value.killSwitch) {
                 if (RootTools.killSwitchEnable()) {
                     killSwitchApplied = true

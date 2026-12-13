@@ -133,6 +133,8 @@ internal class CfChannel(
     private var ws: WebSocket? = null
     private var client: OkHttpClient? = null
     private var openLatch: CountDownLatch? = null
+    private val lifecycleLock = Any()
+    private var closed = false
     private val streams = ConcurrentHashMap<Int, CfStream>()
     private val awaiting = ConcurrentHashMap<Int, CompletableDeferred<Boolean>>()
     private val idLock = Any()
@@ -142,8 +144,15 @@ internal class CfChannel(
     fun open(timeoutMs: Long = 10_000L): Boolean {
         val c = OkHttpClient.Builder()
             .socketFactory(object : SocketFactory() {
-                private fun bound(): Socket = Socket().also { s ->
-                    try { net.bindSocket(s) } catch (e: Exception) {}
+                private fun bound(): Socket {
+                    val s = Socket()
+                    try {
+                        net.bindSocket(s) // Never fall back to the default network.
+                        return s
+                    } catch (e: Exception) {
+                        try { s.close() } catch (_: Exception) {}
+                        throw e
+                    }
                 }
                 override fun createSocket(): Socket = bound()
                 override fun createSocket(host: String?, port: Int): Socket = bound()
@@ -173,10 +182,16 @@ internal class CfChannel(
         val req = Request.Builder().url(url).header("X-Bond-Token", token).build()
         val l = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                opened.set(true)
-                healthy = true
+                synchronized(lifecycleLock) {
+                    if (closed) {
+                        webSocket.cancel()
+                    } else {
+                        opened.set(true)
+                        healthy = true
+                    }
+                }
                 latch.countDown()
-                onLog("🔗🔐 قناة $linkLabel جاهزة")
+                if (opened.get()) onLog("🔗🔐 قناة $linkLabel جاهزة")
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
@@ -197,7 +212,13 @@ internal class CfChannel(
                 die(t.message ?: "فشل القناة")
             }
         }
-        ws = c.newWebSocket(req, l)
+        synchronized(lifecycleLock) {
+            if (closed) {
+                c.dispatcher.executorService.shutdown()
+                return false
+            }
+            ws = c.newWebSocket(req, l)
+        }
         val ok = try { latch.await(timeoutMs, TimeUnit.MILLISECONDS) } catch (e: Exception) { false }
         if (!ok || !opened.get()) {
             try { ws?.cancel() } catch (e: Exception) {}
@@ -221,8 +242,12 @@ internal class CfChannel(
     }
 
     fun close() {
-        healthy = false
-        try { ws?.cancel() } catch (e: Exception) {}
+        synchronized(lifecycleLock) {
+            closed = true
+            healthy = false
+            openLatch?.countDown()
+            try { ws?.cancel() } catch (e: Exception) {}
+        }
         try { client?.connectionPool?.evictAll() } catch (e: Exception) {}
         try { client?.dispatcher?.executorService?.shutdown() } catch (e: Exception) {}
         for ((_, d) in awaiting) d.complete(false)
@@ -322,68 +347,69 @@ internal class CfChannel(
 class CfRelay {
     @Volatile private var url = ""
     @Volatile private var token = ""
+    private val lock = Any()
+    private var generation = 0L
     private val channels = ConcurrentHashMap<String, CfChannel>()
-    private val opening: MutableSet<String> = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private val pending = mutableMapOf<String, CfChannel>()
 
     val configured: Boolean get() = url.isNotEmpty() && token.isNotEmpty()
 
-    /** تحديث الإعدادات؛ أي تغيّر يعيد بناء القنوات. */
+    /** تغيير الإعدادات يبطل القنوات الحالية والقنوات التي لم تنتهِ من الفتح بعد. */
     fun configure(rawUrl: String, rawToken: String): Boolean {
-        val u = normalizeWs(rawUrl)
-        val changed = u != url || rawToken != token
-        url = u
-        token = rawToken
-        if (changed) closeAll()
-        return changed
-    }
-
-    /** "https://x.workers.dev" أو "wss://x/m" ← "wss://x.workers.dev/m". */
-    private fun normalizeWs(raw: String): String {
-        var s = raw.trim()
-        if (s.isEmpty()) return ""
-        val secure = !(s.startsWith("http://") || s.startsWith("ws://"))
-        s = s.removePrefix("https://").removePrefix("http://")
-            .removePrefix("wss://").removePrefix("ws://")
-        s = s.trimEnd('/')
-        if (s.isEmpty()) return ""
-        val host = s.substringBefore('/')
-        val path = s.substringAfter('/', "")
-        if (host.isEmpty()) return ""
-        val p = if (path.isEmpty() || path == "m") "/m" else "/$path"
-        return (if (secure) "wss://" else "ws://") + host + p
-    }
-
-    /** يضمن وجود قناة سليمة للشبكة المعطاة (يفتح واحدة معلّقة في الخلفية إن لزم). */
-    fun ensureChannel(linkLabel: String, net: Network, scope: CoroutineScope, onLog: (String) -> Unit) {
-        if (!configured) return
-        val cur = channels[linkLabel]
-        if (cur != null) {
-            if (cur.healthy && cur.net == net) return
-            // شبكة تغيّرت أو قناة ميتة → أعد البناء
-            try { cur.close() } catch (e: Exception) {}
-            channels.remove(linkLabel)
+        val u = secureRelayUrl(rawUrl)
+        val t = rawToken.trim()
+        synchronized(lock) {
+            val changed = u != url || t != token
+            if (changed) closeAllLocked()
+            url = u
+            token = t
+            return changed
         }
-        if (!opening.add(linkLabel)) return
-        val u = url
-        val t = token
+    }
+
+    /** يضمن وجود قناة سليمة للشبكة المعطاة دون السماح لفتح متأخر بعد الإيقاف. */
+    fun ensureChannel(linkLabel: String, net: Network, scope: CoroutineScope, onLog: (String) -> Unit) {
+        val ch: CfChannel
+        val startedAt: Long
+        synchronized(lock) {
+            if (!configured) return
+            val cur = channels[linkLabel]
+            if (cur != null && cur.healthy && cur.net == net) return
+            if (cur != null) {
+                channels.remove(linkLabel, cur)
+                cur.close()
+            }
+            val old = pending[linkLabel]
+            if (old != null && old.net == net) return
+            if (old != null) old.close()
+            ch = CfChannel(linkLabel, net, url, token, onLog)
+            pending[linkLabel] = ch
+            startedAt = generation
+        }
         scope.launch(Dispatchers.IO) {
             try {
-                val ch = CfChannel(linkLabel, net, u, t, onLog)
-                if (ch.open(10_000L)) {
-                    channels[linkLabel] = ch
-                } else {
-                    ch.close()
-                    onLog("🔗 ⚠ تعذّر فتح قناة $linkLabel إلى المُرحّل")
+                val opened = ch.open(10_000L)
+                synchronized(lock) {
+                    if (opened && generation == startedAt && pending[linkLabel] === ch && configured) {
+                        pending.remove(linkLabel)
+                        channels[linkLabel] = ch
+                    } else {
+                        if (pending[linkLabel] === ch) pending.remove(linkLabel)
+                        ch.close()
+                        if (!opened && generation == startedAt) onLog("🔗 ⚠ تعذّر فتح قناة $linkLabel إلى المُرحّل")
+                    }
                 }
             } catch (e: Exception) {
-                onLog("🔗 ⚠ تعذّر فتح قناة $linkLabel: ${e.message}")
-            } finally {
-                opening.remove(linkLabel)
+                synchronized(lock) {
+                    if (pending[linkLabel] === ch) pending.remove(linkLabel)
+                    ch.close()
+                    if (generation == startedAt) onLog("🔗 ⚠ تعذّر فتح قناة $linkLabel")
+                }
             }
         }
     }
 
-    /** يفتح تدفقاً عبر قناة الشبكة المعطاة — null ⇐ جرّب المسار المباشر. */
+    /** يفتح تدفقاً عبر الشبكة المعطاة؛ الفشل لا يجيز تجاوز التشفير. */
     suspend fun openStream(
         linkLabel: String, net: Network, host: String, port: Int, timeoutMs: Long
     ): CfStream? {
@@ -398,23 +424,25 @@ class CfRelay {
     }
 
     fun anyHealthy(): Boolean = channels.values.any { it.healthy }
-
     fun streamCount(): Int = channels.values.sumOf { it.streamCount() }
 
     fun statusText(): String {
         if (!configured) return ""
-        if (channels.isEmpty()) return "⏳ جارٍ فتح القنوات…"
+        if (channels.isEmpty()) return "⏳ لا قناة جاهزة بعد؛ لن يُستخدم الاتصال المباشر"
         val h = channels.values.count { it.healthy }
-        return when {
-            h == 0 && channels.isNotEmpty() -> "⚠ لا توجد قناة جاهزة (سيُجرّب المباشر)"
-            else -> "🔐 $h قناة مُشفَّرة جاهزة • ${streamCount()} تدفّق"
-        }
+        return if (h == 0) "⚠ لا توجد قناة جاهزة؛ لن يُستخدم الاتصال المباشر"
+        else "🔐 $h قناة مُشفَّرة جاهزة • ${streamCount()} تدفّق"
     }
 
     fun closeAll() {
-        for ((k, ch) in channels) {
-            try { ch.close() } catch (e: Exception) {}
-            channels.remove(k)
-        }
+        synchronized(lock) { closeAllLocked() }
+    }
+
+    private fun closeAllLocked() {
+        generation++
+        for (ch in pending.values) ch.close()
+        pending.clear()
+        for (ch in channels.values) ch.close()
+        channels.clear()
     }
 }

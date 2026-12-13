@@ -49,6 +49,7 @@ object XrayEngine {
             ContextCompat.startForegroundService(ctx, i)
             ""
         } catch (e: Exception) {
+            BondEngine.notifyTunnel("xray", false)
             val msg = e.message ?: "تعذّر تشغيل خدمة Xray"
             state.value = XrayState(error = msg)
             msg

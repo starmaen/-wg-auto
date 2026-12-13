@@ -122,6 +122,8 @@ class BondEngine(private val ctx: Context) {
                 if (source == "wg") wgSplit = emptyList()
             }
             val i = inst ?: return
+            // Stop in-flight physical connections before scheduling the slower iptables work.
+            if (up) i.closePhysicalTraffic()
             if (i.running.get()) {
                 i.scope.launch {
                     try { i.tickPolicy(0) } catch (e: Exception) {}
@@ -131,6 +133,13 @@ class BondEngine(private val ctx: Context) {
 
         /** نداء مختصر لمحرّك WireGuard. */
         fun notifyTunnel(up: Boolean, split: List<String>? = null) = notifyTunnel("wg", up, split)
+
+        /** Stop existing connections when the user changes the relay's security mode. */
+        fun notifyRelaySettingsChanged() {
+            val i = inst ?: return
+            i.closePhysicalTraffic()
+            if (i.running.get()) i.scope.launch { i.tickPolicy(0) }
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -164,6 +173,28 @@ class BondEngine(private val ctx: Context) {
     private val cf = CfRelay()
     /** يمنع تداخل جولتين في تطبيق سياسة النفق (الاستطلاع + التنسيق اللحظي). */
     private val policyLock = Mutex()
+    private val physicalLock = Any()
+    private val physicalSockets = mutableSetOf<Socket>()
+    private val trafficGeneration = AtomicLong(0)
+
+    private fun registerPhysical(socket: Socket, generation: Long): Boolean = synchronized(physicalLock) {
+        if (!running.get() || trafficGeneration.get() != generation || tunnelPolicy() != null) false
+        else { physicalSockets.add(socket); true }
+    }
+
+    private fun closePhysicalTraffic() {
+        synchronized(physicalLock) {
+            trafficGeneration.incrementAndGet()
+            physicalSockets.forEach { it.closeQuietly() }
+            physicalSockets.clear()
+            cf.closeAll()
+        }
+    }
+
+    private fun forgetPhysical(socket: Socket) = synchronized(physicalLock) {
+        physicalSockets.remove(socket)
+        socket.closeQuietly()
+    }
 
     // ---------- الواجهات ومقاييسها ----------
     private data class Link(val label: String, val net: Network, val iface: String)
@@ -211,57 +242,26 @@ class BondEngine(private val ctx: Context) {
                     fail("النواة لا تعرض جدول الاتصالات (nf_conntrack) — الدمج غير مدعوم على هذا الجهاز")
                     return@launch
                 }
-                // 3) قواعد iptables (مع استثناءات نفق مقسّم إن كان نشطاً وقت التشغيل)
+                // Prepare chains while detached. Never attach using a stale VPN snapshot.
                 val uid = android.os.Process.myUid()
-                val policy0 = tunnelPolicy()
-                val split0 = policy0.orEmpty()
-                if (!applyRules(uid, split0)) {
+                if (!applyRules(uid)) {
                     fail("تعذر تثبيت قواعد iptables (REDIRECT) — نواة غير مدعومة")
                     return@launch
                 }
-                quicReady = try { applyQuicRules(uid, split0) } catch (e: Exception) { false }
-                appliedSplit = if (split0.isEmpty()) null else split0
-                // 4) الموزّع المحلي
+                quicReady = try { applyQuicRules(uid) } catch (e: Exception) { false }
+                appliedSplit = null
                 val ss = ServerSocket()
                 ss.reuseAddress = true
                 ss.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT), 512)
                 server = ss
                 startAcceptLoop(ss)
-                // 5) إبقاء شبكة الجوال حيّة + القياس والحارس
-                requestCell()
-                refreshLinks()
                 startLoops()
-                syncRelayChannels()
-                // 6) تركيب قاعدة التحويل بحسب سياسة النفق الحالية
-                if (policy0 == null || !policy0.isNullOrEmpty()) insertHook()
-                val live = hookApplied
-                val fullPause = policy0 != null && policy0.isEmpty() && !live
-                state.update {
-                    it.copy(
-                        mode = when {
-                            live -> "running"
-                            fullPause -> "paused"
-                            else -> "error"
-                        },
-                        lastEvent = when {
-                            live && !policy0.isNullOrEmpty() -> "▶ الدمج يعمل مع النفق المقسّم"
-                            live -> "▶ الدمج يعمل"
-                            fullPause -> "⏸ نفق VPN كامل — الدمج موقوف مؤقتاً"
-                            else -> "⚠ تعذر تركيب قاعدة التحويل"
-                        },
-                        splitCidrs = if (live) policy0?.size ?: 0 else 0,
-                        quicBlocked = live && quicReady && prefs.getBoolean("blockQuic", true)
-                    )
-                }
-                if (!live && !fullPause) {
+                tickPolicy(0)
+                if (!hookApplied && tunnelPolicy() == null) {
                     fail("تعذر تركيب قاعدة التحويل (iptables) — نواة غير مدعومة")
                     return@launch
                 }
-                app.engine.log(
-                    "🔗 ▶ الدمج يعمل: جدولة ذكية لاتصالات TCP بين الواي فاي وبيانات الجوال" +
-                        (if (live && !policy0.isNullOrEmpty()) " • مع استثناءات نفق مقسّم" else "") +
-                        (if (quicReady && prefs.getBoolean("blockQuic", true)) " • QUIC محجوب (يرجع التطبيق إلى TCP)" else "")
-                )
+                app.engine.log("🔗 تهيئة موزّع اتصالات TCP؛ يتوقف عند اكتشاف VPN")
             } catch (e: Exception) {
                 fail("خطأ في بدء الدمج: ${e.message}")
             }
@@ -316,7 +316,7 @@ class BondEngine(private val ctx: Context) {
         server = null
         try { ctProc?.destroy() } catch (e: Exception) {}
         ctProc = null
-        try { cf.closeAll() } catch (e: Exception) {}
+        try { closePhysicalTraffic() } catch (e: Exception) {}
         releaseCell()
         cleanupRules()
         hookApplied = false
@@ -429,8 +429,13 @@ class BondEngine(private val ctx: Context) {
             "while iptables -t nat -D OUTPUT -j $CHAIN 2>/dev/null; do :; done ; " +
             "while iptables -t filter -D OUTPUT -j $QCHAIN 2>/dev/null; do :; done"
         )
-        hookApplied = false
-        return true
+        val nat = RootTools.su("iptables -t nat -S OUTPUT")
+        val filter = RootTools.su("iptables -t filter -S OUTPUT")
+        val gone = nat.first == 0 && filter.first == 0 &&
+            nat.second.lineSequence().none { it.trim() == "-A OUTPUT -j $CHAIN" } &&
+            filter.second.lineSequence().none { it.trim() == "-A OUTPUT -j $QCHAIN" }
+        hookApplied = !gone
+        return gone
     }
 
     // ====================== مراقب nf_conntrack ======================
@@ -501,36 +506,10 @@ class BondEngine(private val ctx: Context) {
      *   ... src=<الجهاز> dst=<الوجهة> sport=<منفذ العميل> dport=<منفذ الوجهة>
      *       src=127.0.0.1 dst=<الجهاز> sport=PORT dport=<منفذ العميل>
      * منفذ المصدر وحده لا يكفي (يجوز تكراره لوجهتين مختلفتين)، لذا نطابق ثلاث مراتب:
-     * صارمة (الطرفان + IP المصدر) → IP المصدر → المنفذ فقط (السلوك السابق كاحتياط). أسطر TIME_WAIT تُتجاهل.
+     * مطابقة صارمة للطرفين وIP المصدر فقط. عند الالتباس نفشل بدلاً من تخمين الوجهة.
      */
-    private fun resolveOriginal(ip: String, port: Int): Pair<String, Int>? {
-        val dump = ctLock.withLock { lastDump }
-        if (dump.isEmpty()) return null
-        val key = "sport=$port "
-        val ipEsc = Regex.escape(ip)
-        val strict = Regex("src=$ipEsc dst=(\\S+) sport=$port dport=(\\d+) .*sport=$PORT dport=$port")
-        val withIp = Regex("src=$ipEsc dst=(\\S+) sport=$port dport=(\\d+)")
-        val anyRe = Regex("src=\\S+ dst=(\\S+) sport=$port dport=(\\d+)")
-
-        fun pick(line: String, re: Regex): Pair<String, Int>? {
-            val m = re.find(line) ?: return null
-            val h = m.groupValues[1]
-            val p = m.groupValues[2].toIntOrNull() ?: return null
-            if (h.startsWith("127.") || p == PORT || p !in 1..65535) return null   // اتصال الموزّع نفسه
-            return h to p
-        }
-
-        var loose: Pair<String, Int>? = null
-        var any: Pair<String, Int>? = null
-        for (line in dump.lineSequence()) {
-            if (!line.contains(key) || !line.contains(" tcp ")) continue
-            if (line.contains(" TIME_WAIT ") || line.contains(" CLOSE ")) continue
-            pick(line, strict)?.let { return it }
-            if (loose == null) loose = pick(line, withIp)
-            if (any == null) any = pick(line, anyRe)
-        }
-        return loose ?: any
-    }
+    private fun resolveOriginal(ip: String, port: Int): Pair<String, Int>? =
+        resolveConntrack(ctLock.withLock { lastDump }, ip, port, PORT)
 
     // ====================== الموزّع المحلي ======================
 
@@ -671,12 +650,12 @@ class BondEngine(private val ctx: Context) {
      * سباق اتصال: الأفضل درجة يبدأ فوراً، والتالي يبدأ بعد 250ms أو فور فشل السابق،
      * وأول ناجح يفوز (ويُغلق الخاسر). أسوأ حالة انقطاع الشبكتين ≈ 2.5 ثانية (كانت 6).
      *
-     * داخل كل مسار: قناة مُشفَّرة إلى مُرحّل كلود فلاير أولاً (إن كانت مفعّلة) ثم اتصال
-     * مباشر كاحتياط — فشل القناة ⇐ لا مشكلة: يُجرب المباشر على نفس الشبكة فوراً.
+     * عند تفعيل المُرحّل يجب نجاح القناة، ولا يُستخدم المباشر كاحتياط.
      * الوجهة تُمرَّر بالاسم إلى المُرحّل (الحلّ عند الحافة بلا DNS محلي).
      */
     private suspend fun connectBest(host: String, port: Int, order: List<Link>): Upstream? {
         if (order.isEmpty()) return null
+        val generation = trafficGeneration.get()
         val useRelay = relayEnabled()
         val winner = CompletableDeferred<Upstream?>()
         val gates = List(order.size) { CompletableDeferred<Unit>() }
@@ -689,6 +668,11 @@ class BondEngine(private val ctx: Context) {
                     if (winner.isCompleted) return@launch
                 }
                 var up: Upstream? = null
+                if (tunnelPolicy() != null || !running.get()) {
+                    if (i + 1 < gates.size) gates[i + 1].complete(Unit)
+                    if (pending.decrementAndGet() == 0) winner.complete(null)
+                    return@launch
+                }
                 // 1) القناة المُشفَّرة (اختياري)
                 if (useRelay) {
                     val st = try {
@@ -705,11 +689,12 @@ class BondEngine(private val ctx: Context) {
                         )
                     }
                 }
-                // 2) مباشر كاحتياط (أو المسار الوحيد إن كانت القنوات معطّلة)
-                if (up == null) {
+                // عند تفعيل المُرحّل المُشفّر لا نتراجع بصمت إلى اتصال مباشر.
+                if (up == null && !useRelay) {
                     val s = Socket()
                     var ok = false
                     try {
+                        if (!registerPhysical(s, generation)) throw java.io.IOException("VPN active")
                         l.net.bindSocket(s)
                         s.tcpNoDelay = true
                         try {
@@ -725,12 +710,16 @@ class BondEngine(private val ctx: Context) {
                         up = Upstream(
                             s.inputStream, s.outputStream,
                             onWriteEof = { try { s.shutdownOutput() } catch (e: Exception) {} },
-                            close = { s.closeQuietly() },
+                            close = { forgetPhysical(s) },
                             link = l
                         )
                     } else {
-                        s.closeQuietly()
+                        forgetPhysical(s)
                     }
+                }
+                if (trafficGeneration.get() != generation || tunnelPolicy() != null || !running.get()) {
+                    try { up?.close?.invoke() } catch (e: Exception) {}
+                    up = null
                 }
                 val wonUp = up
                 if (wonUp != null) {
@@ -764,9 +753,7 @@ class BondEngine(private val ctx: Context) {
 
     /** هل الدمج المُشفَّر (قنوات كلود فلاير) مفعّل ومهيّأ في الإعدادات؟ */
     private fun relayEnabled(): Boolean =
-        prefs.getBoolean("cfRelay", false) &&
-            (prefs.getString("cfRelayUrl", "") ?: "").isNotEmpty() &&
-            (prefs.getString("cfRelayToken", "") ?: "").isNotEmpty()
+        app.store.prefGet("cfRelay") == "1"
 
     /** تمرير ثنائي الاتجاه بخيطين فقط — آخر خيط ينهي ويغلق ويعدّ. */
     private fun relay(client: Socket, up: Upstream, pin: Pin?) {
@@ -828,7 +815,7 @@ class BondEngine(private val ctx: Context) {
 
     /** معدّل فعلي ملاحَظ أعلى من السعة المقدّرة → رفع التقدير. */
     private fun observed(label: String, mbps: Double) {
-        val cur = capMbps[label] ?: return
+        val cur = capMbps[label] ?: 8.0
         if (mbps > cur) capMbps[label] = 0.5 * cur + 0.5 * mbps
     }
 
@@ -1003,10 +990,17 @@ class BondEngine(private val ctx: Context) {
         measureJob = scope.launch {
             while (isActive) {
                 try {
-                    measureLinks()
+                    // Do not create untracked physical probe sockets during VPN transitions.
+                    // Capacity is updated passively from actual bond traffic.
+                    refreshLinks()
+                    val present = links.map { it.label }.toSet()
+                    val w = if ("wifi" in present) (capMbps["wifi"] ?: 8.0) else 0.0
+                    val c = if ("cell" in present) (capMbps["cell"] ?: 8.0) else 0.0
+                    state.update { it.copy(wifiMbps = w, cellMbps = c,
+                        wifiWeightPct = if (w + c > 0) (w * 100 / (w + c)).toInt() else 0) }
                 } catch (e: Exception) {
                 }
-                // أثناء النفق: قياس أهدأ (60s) لتوفير البطارية — والقنوات المُشفَّرة تبقى حيّة
+                // تحديث عرض الشبكات دون فتح اتصالات قياس إضافية (60s) لتوفير البطارية — والقنوات المُشفَّرة تبقى حيّة
                 delay(if (tunnelPolicy() == null) 20_000L else 60_000L)
             }
         }
@@ -1015,76 +1009,41 @@ class BondEngine(private val ctx: Context) {
     /**
      * تطبيق سياسة النفق الحالية (من الحلقة كل ثانيتين + فوراً عند أي تنسيق لحظي):
      *  - نفق كامل → إزالة القواعد فوراً وإيقاف استبقاء شبكة الجوال.
-     *  - نفق مقسّم → استمرار الدمج مع استثناء CIDRs النفق من التحويل (يعملان معاً فعلاً).
+     *  - نفق مقسّم → إيقاف الدمج مؤقتاً كذلك، إلى حين توفر مسار آمن قابل للاختبار.
      *  - لا نفق → استئناف تلقائي + حارس القواعد الدوري.
      */
     private suspend fun tickPolicy(tick: Int) = policyLock.withLock {
+        if (!running.get() || !rulesReady) return@withLock
         refreshLinks()
-        val policy = tunnelPolicy()
-        val uid = android.os.Process.myUid()
-        when {
-            // ---- نفق كامل: الدمج يتوقف كلياً (لا يخرج شيء خارج النفق) ----
-            policy != null && policy.isEmpty() -> {
-                if (hookApplied) {
-                    removeHook()
-                    appliedSplit = null
-                    releaseCell()
-                    state.update {
-                        it.copy(
-                            mode = "paused", lastEvent = "⏸ توقف مؤقت — نفق VPN نشط",
-                            quicBlocked = false, splitCidrs = 0
-                        )
-                    }
-                    app.engine.log("🔗 ⏸ أوقفت الدمج مؤقتاً: نفق نشط (سيُستأنف تلقائياً)")
-                }
+        if (tunnelPolicy() != null) {
+            closePhysicalTraffic()
+            val removed = removeHook()
+            releaseCell()
+            state.update {
+                it.copy(mode = if (removed) "paused" else "error",
+                    errorMsg = if (removed) "" else "تعذر التحقق من إزالة قواعد الدمج؛ أوقف الخدمة وتحقق من الروت",
+                    lastEvent = if (removed) "⏸ الدمج موقوف عند اكتشاف VPN" else "⚠ تعذر إزالة قواعد الدمج",
+                    quicBlocked = false, splitCidrs = 0)
             }
-            // ---- لا نفق: استئناف + حارس القواعد + استبقاء الجوال ----
-            policy == null -> {
-                if (!hookApplied && rulesReady) {
-                    if (insertHook()) {
-                        state.update {
-                            it.copy(
-                                mode = "running", lastEvent = "▶ استئناف الدمج",
-                                quicBlocked = quicReady && prefs.getBoolean("blockQuic", true),
-                                splitCidrs = 0
-                            )
-                        }
-                        app.engine.log("🔗 ▶ استُئنف الدمج")
-                    }
-                } else if (hookApplied && tick % 3 == 0) {
-                    // حارس القواعد: بعض الرومات/السكربتات تمسح قواعد iptables
-                    if (RootTools.su("iptables -t nat -C OUTPUT -j $CHAIN").first != 0) {
-                        app.engine.log("🔗 ↻ قاعدة التحويل اختفت — أُعيد تركيبها")
-                        if (RootTools.su("iptables -t nat -S $CHAIN | grep -q 'REDIRECT --to-ports $PORT'").first != 0) {
-                            applyRules(uid, appliedSplit ?: emptyList())
-                            quicReady = try { applyQuicRules(uid, appliedSplit ?: emptyList()) } catch (e: Exception) { false }
-                        }
-                        insertHook()
-                    }
-                }
-                if (cellCb == null && tick % 15 == 0) requestCell()
+            syncRelayChannels()
+            return@withLock
+        }
+        if (!hookApplied || tick % 3 == 0) {
+            // Check again immediately before attaching. External VPN detection is still asynchronous.
+            if (tunnelPolicy() == null && !insertHook()) {
+                state.update { it.copy(mode = "error", errorMsg = "تعذر تركيب قاعدة التحويل") }
+                return@withLock
             }
-            // ---- نفق مقسّم: الدمج يستمر أثناء النفق لبقية الوجهات ----
-            else -> {
-                if (!hookApplied && rulesReady) insertHook()
-                if (hookApplied && appliedSplit != policy) {
-                    applyRules(uid, policy)
-                    quicReady = try { applyQuicRules(uid, policy) } catch (e: Exception) { false }
-                    appliedSplit = policy
-                    state.update { it.copy(splitCidrs = policy.size) }
-                    app.engine.log("🔗 ▸ نفق مقسّم: ${policy.size} نطاق مستثنى — الدمج يستمر أثناء النفق")
-                }
-                if (hookApplied && cellCb == null) requestCell()
-                if (hookApplied && state.value.mode != "running") {
-                    state.update {
-                        it.copy(
-                            mode = "running",
-                            lastEvent = "▶ الدمج يعمل مع النفق المقسّم (${policy.size} نطاق)",
-                            quicBlocked = quicReady && prefs.getBoolean("blockQuic", true)
-                        )
-                    }
-                }
+            if (tunnelPolicy() != null) {
+                closePhysicalTraffic()
+                removeHook()
+                return@withLock
             }
+        }
+        if (cellCb == null) requestCell()
+        state.update {
+            it.copy(mode = "running", errorMsg = "", lastEvent = "▶ توزيع اتصالات TCP",
+                quicBlocked = quicReady && prefs.getBoolean("blockQuic", true), splitCidrs = 0)
         }
         syncRelayChannels()
     }
@@ -1092,11 +1051,11 @@ class BondEngine(private val ctx: Context) {
     /** مزامنة قنوات الدمج المُشفَّر (كلود فلاير) — بلا قنوات أثناء نفق كامل (لا تجاوز للنفق). */
     private fun syncRelayChannels() {
         try {
-            val on = prefs.getBoolean("cfRelay", false)
-            val u = prefs.getString("cfRelayUrl", "") ?: ""
-            val t = prefs.getString("cfRelayToken", "") ?: ""
+            val on = app.store.prefGet("cfRelay") == "1"
+            val u = app.store.prefGet("cfRelayUrl") ?: ""
+            val t = app.store.prefGet("cfRelayToken") ?: ""
             if (!on || u.isEmpty() || t.isEmpty()) {
-                if (cf.configured) cf.closeAll()
+                cf.closeAll()
                 state.update {
                     it.copy(
                         cfReady = false, cfStreams = 0,
@@ -1106,12 +1065,26 @@ class BondEngine(private val ctx: Context) {
                 return
             }
             cf.configure(u, t)
-            val policy = tunnelPolicy()
-            if (policy != null && policy.isEmpty()) {
-                state.update { it.copy(cfReady = false, cfMsg = "⏸ موقوف — نفق كامل") }
+            if (!cf.configured) {
+                cf.closeAll()
+                state.update { it.copy(cfReady = false, cfStreams = 0, cfMsg = "⚠ رابط المُرحّل غير صالح؛ استخدم HTTPS أو WSS") }
                 return
             }
-            for (l in links) cf.ensureChannel(l.label, l.net, scope) { app.engine.log(it) }
+            val policy = tunnelPolicy()
+            if (policy != null && policy.isEmpty()) {
+                cf.closeAll()
+                state.update { it.copy(cfReady = false, cfStreams = 0, cfMsg = "⏸ موقوف — نفق كامل") }
+                return
+            }
+            synchronized(physicalLock) {
+                // Recheck under the same lock used by notifyTunnel/closePhysicalTraffic;
+                // a late asynchronous channel open is invalidated by CfRelay.closeAll().
+                if (!running.get() || tunnelPolicy() != null) {
+                    cf.closeAll()
+                } else {
+                    for (l in links) cf.ensureChannel(l.label, l.net, scope) { app.engine.log(it) }
+                }
+            }
             state.update {
                 it.copy(
                     cfReady = cf.anyHealthy(), cfMsg = cf.statusText(),
@@ -1130,10 +1103,9 @@ class BondEngine(private val ctx: Context) {
      */
     private fun tunnelPolicy(): List<String>? {
         try {
-            if (sources.isNotEmpty()) {
-                // نفقنا (wg/ovpn/xray): المقسّم يُعلن عند الاتصال؛ ما دونه نفق كامل (سلوك آمن)
-                return wgSplit.ifEmpty { app.engine.splitAllowedIPv4() ?: emptyList() }
-            }
+            // Split-tunnel exemptions were not atomic with hook changes. Until a safe
+            // datapath exists, suspend for every in-app VPN rather than bypass it.
+            if (synchronized(sources) { sources.isNotEmpty() }) return emptyList()
             // نفق خارجي (أو نفق اختبار قيد التنفيذ) — أولوية مطلقة
             if (NetUtil.all(cm).any { it.isVpn }) return emptyList()
         } catch (e: Exception) {
