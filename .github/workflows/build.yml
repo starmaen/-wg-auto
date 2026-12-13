@@ -14,6 +14,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Test relay protocol
+        run: node --test cloudflare/bond-relay/test/relay.test.cjs
+
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -35,7 +42,7 @@ jobs:
         run: |
           # إعادة المحاولة تلقائياً عند ازدحام Maven Central (429 Too Many Requests)
           for i in 1 2 3; do
-            gradle assembleDebug --stacktrace && exit 0
+            gradle testDebugUnitTest assembleDebug --stacktrace && exit 0
             echo "المحاولة $i فشلت — إعادة المحاولة بعد 45 ثانية..."
             sleep 45
           done
@@ -50,13 +57,13 @@ jobs:
 
       # رابط مباشر ثابت للتحميل (أنسب للهاتف والحظر الجغرافي من صفحة Artifacts)
       - name: Clear old rolling asset
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         run: gh release delete-asset latest app-debug.apk --yes 2>/dev/null || true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish rolling release
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
