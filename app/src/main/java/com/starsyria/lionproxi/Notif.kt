@@ -1,4 +1,6 @@
-package com.starsyria.lionproxi\n\nimport com.star.wgauto.R
+package com.starsyria.lionproxi
+
+import com.star.wgauto.R
 
 import android.app.Notification
 import android.app.NotificationChannel
