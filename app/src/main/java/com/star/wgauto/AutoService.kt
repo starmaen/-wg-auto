@@ -39,7 +39,10 @@ class AutoService : Service() {
             NotificationChannel(CHANNEL, "WG Auto", NotificationManager.IMPORTANCE_LOW)
         )
         promote()
-        monitor = NetMonitor(this) { kind -> app.engine.onNetworkChanged(kind) }.also { it.start() }
+        monitor = NetMonitor(this) { kind ->
+            if (!com.starsyria.lionproxi.VpnState.isActiveTunnel())
+                app.engine.onNetworkChanged(kind)
+        }.also { it.start() }
         scope.launch {
             combine(app.engine.status, app.engine.netInfo) { st, ni ->
                 val d = ni.direct
@@ -100,6 +103,7 @@ class AutoService : Service() {
         while (true) {
             delay(15_000)
             tick++
+            if (com.starsyria.lionproxi.VpnState.isActiveTunnel()) continue
             app.engine.watchdog()
             val st = app.engine.status.value
             val s = app.store.settings.value

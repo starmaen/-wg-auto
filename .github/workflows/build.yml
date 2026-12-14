@@ -38,6 +38,22 @@ jobs:
             https://github.com/2dust/AndroidLibXrayLite/releases/download/v26.10.21/libv2ray.aar
           ls -lh app/libs/libv2ray.aar
 
+
+      - name: Fetch Lion Proxi SOCKS5 tunnel engine (pinned)
+        run: |
+          git clone https://github.com/heiher/hev-socks5-tunnel.git app/src/main/jni/hev-socks5-tunnel
+          cd app/src/main/jni/hev-socks5-tunnel
+          git checkout 74a76b9eca60f34b72f333f8664d353a0c9adf20
+          git submodule update --init --recursive --depth 1
+          cd "$GITHUB_WORKSPACE"
+          python3 tools/patch_hev.py app/src/main/jni/hev-socks5-tunnel/src/hev-jni.c
+
+      - name: Install Android NDK for Lion Proxi
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "ndk;26.3.11579264" "platforms;android-34" "build-tools;34.0.0"
+
       - name: Build debug APK
         run: |
           # إعادة المحاولة تلقائياً عند ازدحام Maven Central (429 Too Many Requests)

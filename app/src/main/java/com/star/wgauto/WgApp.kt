@@ -11,6 +11,17 @@ class WgApp : Application() {
         super.onCreate()
         // عملية Xray منفصلة: لا نُنشئ فيها محرّك WireGuard (Go runtime ثانٍ) ولا التخزين.
         if (isXrayProcess()) return
+        com.starsyria.lionproxi.Store.init(this)
+        com.starsyria.lionproxi.Notif.createChannels(this)
+        com.starsyria.lionproxi.Advanced.init(this)
+        if (com.starsyria.lionproxi.Store.settings.value.advanced) {
+            Thread {
+                try {
+                    com.starsyria.lionproxi.Advanced.refresh()
+                    com.starsyria.lionproxi.Advanced.cleanupOrphans()
+                } catch (_: Throwable) { }
+            }.start()
+        }
         store = Store(this)
         engine = Engine(this, store)
         ovpn = OvpnEngine(this, store)

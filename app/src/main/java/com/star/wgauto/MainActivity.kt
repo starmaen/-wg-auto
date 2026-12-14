@@ -129,7 +129,9 @@ class Actions(
     val startExtraXray: (ExtraServer) -> Unit
 )
 
-class MainActivity : ComponentActivity() {
+class MainActivity : androidx.fragment.app.FragmentActivity() {
+    private val lionLocked = androidx.compose.runtime.mutableStateOf(false)
+    private var lionLeftAt = 0L
     private val app get() = application as WgApp
     private var pendingAfterPerm: (() -> Unit)? = null
 
@@ -151,6 +153,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun beginXray(s: ExtraServer) {
+        com.starsyria.lionproxi.stopVpn(this)
         val same = setOf("vmess", "vless", "trojan", "ss")
         xrayOrder = listOf(s.id) + app.store.extra.value
             .filter { it.connectable && it.protocol in same && it.id != s.id }
@@ -331,6 +334,7 @@ class MainActivity : ComponentActivity() {
                 }
             },
             activateConfig = { id ->
+                com.starsyria.lionproxi.stopVpn(this)
                 app.store.updateSettings { it.copy(autoConfig = false, selConfigId = id) }
                 app.ovpn.stop()
                 cancelXrayAuto()
@@ -368,6 +372,7 @@ class MainActivity : ComponentActivity() {
             // سيرفر مستورد من اشتراك عام: نفق واحد فقط — نوقف WireGuard ثم نشغّل الكونفيج كما هو
             startExtraOvpn = { s ->
                 withVpnPermission {
+                    com.starsyria.lionproxi.stopVpn(this)
                     cancelXrayAuto()
                     XrayEngine.stop(this)
                     if (app.engine.status.value.running) app.engine.stop()
@@ -390,10 +395,38 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkScheme else lightScheme) {
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                    LicenseGate(app) { Root(app, actions) }
+                    if (lionLocked.value) com.starsyria.lionproxi.LockScreen { authenticateLion() }
+                    else LicenseGate(app) { Root(app, actions) }
                 }
             }
         }
+    }
+
+
+    override fun onStop() { super.onStop(); lionLeftAt = android.os.SystemClock.elapsedRealtime() }
+    override fun onStart() {
+        super.onStart()
+        if (com.starsyria.lionproxi.Store.settings.value.appLock && !lionLocked.value &&
+            lionLeftAt != 0L && android.os.SystemClock.elapsedRealtime() - lionLeftAt > 20_000 &&
+            com.starsyria.lionproxi.canUseBiometric(this)) {
+            lionLocked.value = true
+            authenticateLion()
+        }
+    }
+    private fun authenticateLion() {
+        val prompt = androidx.biometric.BiometricPrompt(
+            this, androidx.core.content.ContextCompat.getMainExecutor(this),
+            object : androidx.biometric.BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(
+                    result: androidx.biometric.BiometricPrompt.AuthenticationResult) {
+                    lionLocked.value = false
+                }
+            })
+        val info = androidx.biometric.BiometricPrompt.PromptInfo.Builder()
+            .setTitle("WG Auto · Lion Proxi").setSubtitle("أكّد هويتك لفتح التطبيق")
+            .setAllowedAuthenticators(com.starsyria.lionproxi.biometricAuthenticators())
+        if (android.os.Build.VERSION.SDK_INT < 30) info.setNegativeButtonText("إلغاء")
+        prompt.authenticate(info.build())
     }
 
     override fun onDestroy() {
@@ -403,6 +436,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (com.starsyria.lionproxi.VpnState.isActiveTunnel()) return
         // فحص خفيف عند فتح التطبيق: لا يُسقط النفق العامل، فقط يحدّث الأرقام المعروضة
         val st = app.engine.status.value
         if (st.running && st.connected) app.engine.healthCheck()
@@ -442,6 +476,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startVpn() {
+        com.starsyria.lionproxi.stopVpn(this)
         app.ovpn.stop() // نفق واحد فقط: فصل OpenVPN الداخلي قبل تشغيل WireGuard
         cancelXrayAuto()
         XrayEngine.stop(this)
@@ -619,7 +654,7 @@ fun LicenseGate(app: WgApp, content: @Composable () -> Unit) {
 fun Root(app: WgApp, a: Actions) {
     var tab by remember { mutableIntStateOf(0) }
     val titles = listOf(
-        "🏠 الرئيسية", "📄 الكونفيجات", "🌍 VPN", "🚀 سيرفرات", "🔗 الدمج", "🛡️ DNS", "⚙️ الإعدادات"
+        "🏠 الرئيسية", "📄 الكونفيجات", "🌍 VPN", "🚀 سيرفرات", "🔗 الدمج", "🛡️ DNS", "🦁 Lion Proxi", "⚙️ الإعدادات"
     )
     Surface(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().systemBarsPadding()) {
@@ -644,6 +679,7 @@ fun Root(app: WgApp, a: Actions) {
                 3 -> ExtraServersTab(app, a)
                 4 -> BondTab(app)
                 5 -> DnsTab(app)
+                6 -> com.starsyria.lionproxi.LionServiceTab()
                 else -> SettingsTab(app, a)
             }
         }
@@ -3003,6 +3039,7 @@ suspend fun autoConnectOvpnBest(
  * ثم يشغّل الكونفيج المفلتر حسب تفضيل البروتوكول عبر المحرك المدمج. يعيد رسالة عرض.
  */
 fun startOvpnInternal(app: WgApp, server: OvpnServer, prefer: String): String {
+    com.starsyria.lionproxi.stopVpn(app)
     if (server.stale)
         return "هذا السيرفر غاب عن آخر تحديث — اختر سيرفراً غير موسوم بـ (قديم)"
     if (app.engine.status.value.running) app.engine.stop()

@@ -5,6 +5,9 @@ plugins {
 }
 
 android {
+    ndkVersion = "26.3.11579264"
+    externalNativeBuild { ndkBuild { path = file("src/main/jni/Android.mk") } }
+
     namespace = "com.star.wgauto"
     compileSdk = 34
 
@@ -12,8 +15,8 @@ android {
         applicationId = "com.star.wgauto"
         minSdk = 26
         targetSdk = 34
-        versionCode = 63
-        versionName = "1.62"
+        versionCode = 64
+        versionName = "1.63-lion"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
@@ -70,6 +73,13 @@ dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")
 
     implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.biometric:biometric:1.1.0")
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
+    implementation("androidx.fragment:fragment:1.8.3")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.5")
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    implementation("androidx.compose.material:material-icons-extended")
     // نسخة متوافقة مع صفحات 16KB (الأقدم تظهر تحذير توافق وتسقط على أجهزة 16K)
     implementation("androidx.graphics:graphics-path:1.1.0")
     implementation("androidx.activity:activity-compose:1.9.2")
