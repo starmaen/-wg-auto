@@ -78,6 +78,7 @@ dependencies {
     implementation("dev.rikka.shizuku:provider:13.1.5")
     implementation("androidx.fragment:fragment:1.8.3")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.5")
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("androidx.compose.material:material-icons-extended")
     // نسخة متوافقة مع صفحات 16KB (الأقدم تظهر تحذير توافق وتسقط على أجهزة 16K)

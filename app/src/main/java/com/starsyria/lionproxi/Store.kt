@@ -32,6 +32,20 @@ object Store {
 
     fun activeProfile(): ProxyProfile? = profiles.value.firstOrNull { it.id == activeId.value }
 
+    fun webshareApiKey(): String = prefs.getString("webshare_api_key", "") ?: ""
+    fun setWebshareApiKey(v: String) { prefs.edit().putString("webshare_api_key", v.trim()).apply() }
+    fun webshareAutoSync(): Boolean = prefs.getBoolean("webshare_auto_sync", false)
+    fun setWebshareAutoSync(v: Boolean) { prefs.edit().putBoolean("webshare_auto_sync", v).apply() }
+    fun webshareLastSync(): Long = prefs.getLong("webshare_last_sync", 0L)
+    fun setWebshareLastSync(v: Long) { prefs.edit().putLong("webshare_last_sync", v).apply() }
+
+    fun mergeWebshareProfiles(list: List<ProxyProfile>) {
+        val merged = profiles.value.filterNot { it.id.startsWith("ws-") } + list.distinctBy { it.id }
+        persistProfiles(merged)
+        if (activeId.value == null || merged.none { it.id == activeId.value })
+            setActive(merged.firstOrNull()?.id)
+    }
+
     private fun load() {
         val list = try {
             val arr = JSONArray(prefs.getString("profiles", "[]"))
