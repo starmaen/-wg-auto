@@ -68,7 +68,7 @@ fun AutoHygieneCard() {
             )
 
             // ---------------- الانتقاء التلقائي
-            SwitchRow(
+            HygieneSwitchRow(
                 title = "الانتقاء التلقائي للأفضل والأسرع",
                 sub = "عند كل اتصال تُفحص البروكسيات الصالحة ويُختار الأسرع العامل تلقائياً.",
                 checked = s.autoPick,
@@ -86,7 +86,7 @@ fun AutoHygieneCard() {
             HorizontalDivider(Modifier.padding(vertical = 4.dp))
 
             // ---------------- الحذف التلقائي
-            SwitchRow(
+            HygieneSwitchRow(
                 title = "الحذف التلقائي 🧹",
                 sub = "حذف تلقائي لما انتهت صلاحيته أو تجاوز حد الإخفاقات (قبل الاتصال وبعد كل فحص).",
                 checked = s.autoPurge,
@@ -96,13 +96,13 @@ fun AutoHygieneCard() {
             }
 
             if (s.autoPurge) {
-                SwitchRow(
+                HygieneSwitchRow(
                     title = "حذف ما انتهت صلاحيته الزمنية",
                     sub = "يُقارن تاريخ الانتهاء بساعة الجهاز.",
                     checked = s.purgeExpired,
                 ) { v -> Store.update { it.copy(purgeExpired = v) } }
 
-                SwitchRow(
+                HygieneSwitchRow(
                     title = "حذف من يفشل $limit اختبارات متتالية",
                     sub = "ينطبق على الاختبار الفردي والجماعي وفحص الصحة الدوري.",
                     checked = s.purgeFailed,
@@ -221,7 +221,7 @@ fun BulkDeleteDialog(count: Int, label: String, onDismiss: () -> Unit, onConfirm
 }
 
 @Composable
-internal fun SwitchRow(title: String, sub: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+internal fun HygieneSwitchRow(title: String, sub: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(
         Modifier.fillMaxWidth().padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
