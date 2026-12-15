@@ -77,7 +77,30 @@ fun ProfilesScreen(modifier: Modifier = Modifier) {
         }
     }
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) importUri = uri
+        if (uri != null) scope.launch {
+            try {
+                val text = withContext(Dispatchers.IO) {
+                    ctx.contentResolver.openInputStream(uri)!!.use {
+                        it.readBytes().toString(Charsets.UTF_8)
+                    }
+                }
+                if (text.trim().startsWith("LIONPX1:")) {
+                    importUri = uri
+                } else {
+                    val found = withContext(Dispatchers.Default) {
+                        ProxyImport.parse(text, "Downloaded")
+                    }
+                    if (found.isEmpty()) {
+                        Toast.makeText(ctx, "لم أجد بروكسيات SOCKS5 مفهومة في الملف", Toast.LENGTH_LONG).show()
+                    } else {
+                        Store.mergeImportedProfiles(found)
+                        Toast.makeText(ctx, "تم استيراد ${found.size} بروكسي", Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (e: Exception) {
+                Toast.makeText(ctx, e.message ?: "تعذرت قراءة الملف", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     Box(modifier.fillMaxSize()) {
@@ -89,7 +112,7 @@ fun ProfilesScreen(modifier: Modifier = Modifier) {
             )
         }
         LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            item { WebshareCard() }
+            item { WebshareCard() }\n            item { ProxySourcesCard() }
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     TextButton(enabled = profiles.isNotEmpty(), onClick = {
