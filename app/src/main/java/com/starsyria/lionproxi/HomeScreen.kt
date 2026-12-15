@@ -64,6 +64,8 @@ fun HomeScreen(modifier: Modifier = Modifier) {
     val active = profiles.firstOrNull { it.id == activeId }
     val currentName by VpnState.currentProfile.collectAsState()
     val settings by Store.settings.collectAsState()
+    val autoBest by ProxyHealth.lastBest.collectAsState()
+    val autoProgress by ProxyHealth.progress.collectAsState()
     val adv by Advanced.status.collectAsState()
     val guardOn by Advanced.guardOn.collectAsState()
     val hotspotOn by Advanced.hotspotOn.collectAsState()
@@ -177,6 +179,27 @@ fun HomeScreen(modifier: Modifier = Modifier) {
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 profiles.forEach { p ->
                     DropdownMenuItem(text = { Text(p.name) }, onClick = { Store.setActive(p.id); menu = false })
+                }
+            }
+        }
+
+        if (settings.autoPick) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(12.dp)) {
+                    Text("🎯 الانتقاء التلقائي مفعّل", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "عند كل اتصال تُفحص البروكسيات الصالحة ويُختار الأسرع العامل تلقائياً.",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    autoBest?.let { b ->
+                        if (b.ok) Text("آخر انتقاء: ${b.name} — ${b.ms}ms", fontSize = 12.sp, color = Green)
+                    }
+                    if (state == ConnState.CONNECTING && autoProgress.second > 0) {
+                        Text("جارٍ فحص ${autoProgress.first}/${autoProgress.second}…", fontSize = 12.sp)
+                    }
                 }
             }
         }

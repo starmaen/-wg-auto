@@ -4,7 +4,9 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,16 +21,20 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -38,15 +44,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.layout.Box
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -56,12 +60,38 @@ fun ProfilesScreen(modifier: Modifier = Modifier) {
     val scope = rememberCoroutineScope()
     val profiles by Store.profiles.collectAsState()
     val activeId by Store.activeId.collectAsState()
+    val settings by Store.settings.collectAsState()
     val latency by VpnState.latency.collectAsState()
+    val running by ProxyHealth.running.collectAsState()
+    val progress by ProxyHealth.progress.collectAsState()
     var editing by remember { mutableStateOf<ProxyProfile?>(null) }
     var adding by remember { mutableStateOf(false) }
     var askExportPass by remember { mutableStateOf(false) }
     var exportPass by remember { mutableStateOf<String?>(null) }
     var importUri by remember { mutableStateOf<Uri?>(null) }
+    var selectMode by remember { mutableStateOf(false) }
+    var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var pending by remember { mutableStateOf<DeleteRequest?>(null) }
+    var status by remember { mutableStateOf<String?>(null) }
+    val failLimit = settings.failLimitSafe
+
+    // حذف أي بروكسي اختفى من التحديد (حُذف أو استُورد من جديد)
+    LaunchedEffect(profiles) {
+        val ids = profiles.map { it.id }.toSet()
+        if (!ids.containsAll(selected)) selected = selected.intersect(ids)
+        if (profiles.isEmpty() && selectMode) { selectMode = false; selected = emptySet() }
+    }
+
+    fun groupTest() {
+        if (profiles.isEmpty() || running) return
+        scope.launch {
+            status = "جارٍ فحص ${profiles.size} بروكسي على التوازي…"
+            Toast.makeText(ctx, "جارٍ فحص كل البروكسيات…", Toast.LENGTH_SHORT).show()
+            val r = ProxyHealth.testAll(profiles)
+            status = r.summary
+            Toast.makeText(ctx, r.summary, Toast.LENGTH_LONG).show()
+        }
+    }
 
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val pass = exportPass
@@ -112,67 +142,129 @@ fun ProfilesScreen(modifier: Modifier = Modifier) {
             )
         }
         LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            item { AutoHygieneCard() }
             item { WebshareCard() }
             item { ProxySourcesCard() }
+
+            // ---------------- شريط الأدوات
             item {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TextButton(enabled = profiles.isNotEmpty(), onClick = {
-                        Toast.makeText(ctx, "جارٍ فحص كل البروكسيات…", Toast.LENGTH_SHORT).show()
-                        scope.launch {
-                            profiles.forEach { p ->
-                                val r = withContext(Dispatchers.IO) { ProxyTester.test(p) }
-                                VpnState.latency.update { it + (p.id to (if (r.ok) r.ms else -1L)) }
-                            }
-                            Toast.makeText(ctx, "اكتمل الفحص", Toast.LENGTH_SHORT).show()
-                        }
-                    }) { Text("فحص الكل") }
-                    TextButton(enabled = profiles.isNotEmpty(), onClick = { askExportPass = true }) { Text("تصدير") }
-                    TextButton(onClick = { importLauncher.launch(arrayOf("*/*")) }) { Text("استيراد") }
-                }
-            }
-            items(profiles, key = { it.id }) { p ->
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-                    Column(Modifier.padding(12.dp)) {
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            RadioButton(selected = p.id == activeId, onClick = { Store.setActive(p.id) })
-                            Column(Modifier.weight(1f)) {
-                                Text(p.name, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                                Text(
-                                    "${p.host}:${p.port}" + if (p.username.isNotEmpty()) "  •  مصادقة" else "",
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp,
-                                )
-                                latency[p.id]?.let { ms ->
-                                    Text(
-                                        if (ms >= 0) "الاستجابة: ${ms}ms" else "آخر فحص: فشل",
-                                        fontSize = 12.sp, color = if (ms >= 0) Green else Red,
-                                    )
-                                }
-                                expiryText(p.expiry)?.let { t ->
-                                    val d = daysLeft(p.expiry) ?: 99
-                                    Text(t, fontSize = 12.sp, color = if (d <= 3) Red else MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
+                            TextButton(enabled = profiles.isNotEmpty() && !running, onClick = { groupTest() }) {
+                                Text(if (running) "جارٍ الفحص…" else "فحص الكل")
                             }
+                            TextButton(
+                                enabled = !running,
+                                onClick = {
+                                    if (selectMode) {
+                                        selectMode = false
+                                        selected = emptySet()
+                                    } else {
+                                        selectMode = true
+                                    }
+                                },
+                            ) { Text(if (selectMode) "إنهاء التحديد" else "تحديد متعدد") }
+                            TextButton(enabled = profiles.isNotEmpty(), onClick = { askExportPass = true }) { Text("تصدير") }
+                            TextButton(enabled = !running, onClick = { importLauncher.launch(arrayOf("*/*")) }) { Text("استيراد") }
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            TextButton(onClick = {
-                                Toast.makeText(ctx, "جارٍ الفحص…", Toast.LENGTH_SHORT).show()
-                                scope.launch {
-                                    val r = withContext(Dispatchers.IO) { ProxyTester.test(p) }
-                                    VpnState.latency.update { it + (p.id to (if (r.ok) r.ms else -1L)) }
-                                    Toast.makeText(ctx, r.message, Toast.LENGTH_LONG).show()
-                                }
-                            }) { Text("فحص") }
-                            TextButton(onClick = { editing = p }) { Text("تعديل") }
-                            TextButton(onClick = { Store.deleteProfile(p.id) }) { Text("حذف") }
+                        if (running) {
+                            val total = progress.second.coerceAtLeast(1)
+                            LinearProgressIndicator(
+                                progress = { progress.first.toFloat() / total },
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                            )
+                            Text(
+                                "فُحص ${progress.first} من ${progress.second}",
+                                Modifier.padding(8.dp), fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        status?.let {
+                            Text(it, Modifier.padding(horizontal = 12.dp, vertical = 4.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
                         }
                     }
                 }
+            }
+
+            // ---------------- شريط الحذف الجماعي اليدوي
+            if (selectMode) {
+                item {
+                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+                        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("محدد: ${selected.size} من ${profiles.size}", Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+                                TextButton(onClick = { selected = profiles.map { it.id }.toSet() }) { Text("الكل") }
+                                TextButton(onClick = { selected = emptySet() }) { Text("لا شيء") }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Button(
+                                    enabled = selected.isNotEmpty(),
+                                    colors = ButtonDefaults.buttonColors(containerColor = Red),
+                                    onClick = { pending = DeleteRequest(selected, "البروكسيات المحددة") },
+                                ) { Text("حذف المحدد (${selected.size})") }
+                                TextButton(
+                                    enabled = profiles.isNotEmpty(),
+                                    onClick = { pending = DeleteRequest(profiles.map { it.id }.toSet(), "كل البروكسيات") },
+                                ) { Text("حذف الكل (${profiles.size})") }
+                            }
+                            Text(
+                                "التحديد المتعدد يحذف ما تختاره فقط — مفرد أو عدة عناصر أو الكل، مع تأكيد قبل التنفيذ.",
+                                fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+
+            items(profiles, key = { it.id }) { p ->
+                ProfileRow(
+                    p = p,
+                    active = p.id == activeId,
+                    selectMode = selectMode,
+                    checked = p.id in selected,
+                    failLimit = failLimit,
+                    latency = latency[p.id],
+                    onToggleSelect = {
+                        selected = if (p.id in selected) selected - p.id else selected + p.id
+                    },
+                    onActivate = { Store.setActive(p.id) },
+                    onTest = {
+                        if (running) {
+                            Toast.makeText(ctx, "انتظر انتهاء الفحص الحالي", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(ctx, "جارٍ الفحص…", Toast.LENGTH_SHORT).show()
+                            scope.launch {
+                                val r = ProxyHealth.testOne(p)
+                                Toast.makeText(ctx, r.message, Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    },
+                    onEdit = { editing = p },
+                    onDelete = { pending = DeleteRequest(setOf(p.id), "البروكسي «${p.name}»") },
+                )
             }
             item { Box(Modifier.padding(40.dp)) }
         }
         FloatingActionButton(onClick = { adding = true }, modifier = Modifier.align(Alignment.BottomStart).padding(20.dp)) {
             Icon(Icons.Default.Add, contentDescription = "إضافة")
         }
+    }
+
+    // ---------------- تأكيد الحذف (مفرد / متعدد / شامل)
+    pending?.let { req ->
+        BulkDeleteDialog(
+            count = req.ids.size,
+            label = req.label,
+            onDismiss = { pending = null },
+            onConfirm = {
+                val n = Store.deleteProfiles(req.ids)
+                selected = selected - req.ids
+                pending = null
+                status = "حُذف $n بروكسي"
+                Toast.makeText(ctx, "حُذف $n بروكسي", Toast.LENGTH_LONG).show()
+            },
+        )
     }
 
     if (askExportPass) {
@@ -202,6 +294,77 @@ fun ProfilesScreen(modifier: Modifier = Modifier) {
             onDismiss = { adding = false; editing = null },
             onSave = { Store.saveProfile(it); adding = false; editing = null },
         )
+    }
+}
+
+/** طلب حذف بعد التأكيد: مجموعة معرّفات + وصف يُعرض في الحوار. */
+private data class DeleteRequest(val ids: Set<String>, val label: String)
+
+@Composable
+private fun ProfileRow(
+    p: ProxyProfile,
+    active: Boolean,
+    selectMode: Boolean,
+    checked: Boolean,
+    failLimit: Int,
+    latency: Long?,
+    onToggleSelect: () -> Unit,
+    onActivate: () -> Unit,
+    onTest: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val container = if (checked) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant
+    Card(colors = CardDefaults.cardColors(containerColor = container)) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clickable { if (selectMode) onToggleSelect() else onActivate() }
+                .padding(12.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (selectMode) {
+                    Checkbox(checked = checked, onCheckedChange = { onToggleSelect() })
+                } else {
+                    RadioButton(selected = active, onClick = onActivate)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(p.name, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "${p.host}:${p.port}" + if (p.username.isNotEmpty()) "  •  مصادقة" else "",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp,
+                    )
+                    HealthLine(p = p, failLimit = failLimit, latency = latency)
+                    expiryText(p.expiry)?.let { t ->
+                        val d = daysLeft(p.expiry) ?: 99
+                        Text(t, fontSize = 12.sp, color = if (d <= 3) Red else MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = onTest) { Text("فحص") }
+                TextButton(onClick = onEdit) { Text("تعديل") }
+                TextButton(onClick = onDelete) { Text("حذف") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HealthLine(p: ProxyProfile, failLimit: Int, latency: Long?) {
+    val ms = latency ?: p.lastMs
+    val failsText = if (p.fails > 0) "  •  إخفاقات ${p.fails}/$failLimit" else ""
+    when {
+        !p.tested && latency == null ->
+            Text("لم يُفحص بعد", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        ms > 0 ->
+            Text(
+                "آخر فحص: ${ms}ms$failsText",
+                fontSize = 12.sp,
+                color = if (p.fails > 0) Red else Green,
+            )
+        else ->
+            Text("آخر فحص: فشل$failsText", fontSize = 12.sp, color = if (p.fails >= failLimit) Red else MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -263,6 +426,9 @@ private fun ProfileDialog(initial: ProxyProfile?, onDismiss: () -> Unit, onSave:
                 )
                 TextButton(onClick = { show = !show }) { Text(if (show) "إخفاء كلمة المرور" else "إظهار كلمة المرور") }
                 Text("النوع المدعوم: SOCKS5 (مع أو بدون مصادقة).", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (initial != null && initial.fails > 0) {
+                    Text("عدّاد الإخفاقات الحالي: ${initial.fails} — يُصفَّر تلقائياً عند أول نجاح.", fontSize = 12.sp, color = Red)
+                }
                 if (error != null) Text(error!!, color = Red, fontSize = 13.sp)
             }
         },
@@ -280,6 +446,9 @@ private fun ProfileDialog(initial: ProxyProfile?, onDismiss: () -> Unit, onSave:
                             id = initial?.id ?: java.util.UUID.randomUUID().toString(),
                             name = name.ifBlank { host },
                             host = host, port = p, username = user, password = pass, expiry = ex,
+                            fails = initial?.fails ?: 0,
+                            lastMs = initial?.lastMs ?: 0L,
+                            lastTest = initial?.lastTest ?: 0L,
                         ),
                     )
                 }

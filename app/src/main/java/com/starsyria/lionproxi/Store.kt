@@ -89,6 +89,11 @@ object Store {
             advTransparent = prefs.getBoolean("advTransparent", d.advTransparent),
             advGuard = prefs.getBoolean("advGuard", d.advGuard),
             advIpv6Off = prefs.getBoolean("advIpv6Off", d.advIpv6Off),
+            autoPick = prefs.getBoolean("autoPick", d.autoPick),
+            autoPurge = prefs.getBoolean("autoPurge", d.autoPurge),
+            purgeExpired = prefs.getBoolean("purgeExpired", d.purgeExpired),
+            purgeFailed = prefs.getBoolean("purgeFailed", d.purgeFailed),
+            failLimit = prefs.getInt("failLimit", d.failLimit),
         )
     }
 
@@ -100,8 +105,46 @@ object Store {
     }
 
     fun deleteProfile(id: String) {
-        persistProfiles(profiles.value.filterNot { it.id == id })
-        if (activeId.value == id) setActive(profiles.value.firstOrNull()?.id)
+        deleteProfiles(listOf(id))
+    }
+
+    /** يحذف أي عدد من البروكسيات بضربة واحدة (مفرد / متعدد / شامل) ويصحّح البروكسي النشط. */
+    fun deleteProfiles(ids: Collection<String>): Int {
+        if (ids.isEmpty()) return 0
+        val drop = ids.toSet()
+        val cur = profiles.value
+        val next = cur.filterNot { it.id in drop }
+        val removed = cur.size - next.size
+        if (removed == 0) return 0
+        persistProfiles(next)
+        if (activeId.value in drop || next.none { it.id == activeId.value }) {
+            setActive(next.firstOrNull()?.id)
+        }
+        return removed
+    }
+
+    /** يحدّث بروكسياً واحداً (يُستعمل لعدّاد الإخفاقات ونتيجة آخر فحص). */
+    fun updateProfile(id: String, change: (ProxyProfile) -> ProxyProfile) {
+        val cur = profiles.value
+        val idx = cur.indexOfFirst { it.id == id }
+        if (idx < 0) return
+        val updated = change(cur[idx])
+        if (updated == cur[idx]) return
+        persistProfiles(cur.toMutableList().also { it[idx] = updated })
+    }
+
+    /** يعدّل كل البروكسيات في تمريرة واحدة مع كتابة واحدة على القرص (يُستعمل لعدّادات الصحة). */
+    fun mutateAll(change: (ProxyProfile) -> ProxyProfile) {
+        val cur = profiles.value
+        if (cur.isEmpty()) return
+        val next = cur.map(change)
+        if (next == cur) return
+        persistProfiles(next)
+    }
+
+    /** تصفير عدّادات الصحة لكل البروكسيات (زر «تصفير الإخفاقات»). */
+    fun resetHealth() {
+        mutateAll { it.copy(fails = 0, lastMs = 0L, lastTest = 0L) }
     }
 
     fun setActive(id: String?) {
@@ -137,6 +180,11 @@ object Store {
             .putBoolean("advTransparent", s.advTransparent)
             .putBoolean("advGuard", s.advGuard)
             .putBoolean("advIpv6Off", s.advIpv6Off)
+            .putBoolean("autoPick", s.autoPick)
+            .putBoolean("autoPurge", s.autoPurge)
+            .putBoolean("purgeExpired", s.purgeExpired)
+            .putBoolean("purgeFailed", s.purgeFailed)
+            .putInt("failLimit", s.failLimitSafe)
             .apply()
     }
 }

@@ -17,7 +17,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -92,11 +91,13 @@ class LionVpnService : VpnService() {
 
     // ------------------------------------------------------------------ connect
 
-    private fun initialConnect() {
+    private suspend fun initialConnect() {
         val s = Store.settings.value
         if (s.splitMode == SplitMode.ONLY && s.splitApps.isEmpty()) {
             throw IllegalStateException("وضع «التطبيقات المحددة فقط» مفعّل ولم تحدد أي تطبيق")
         }
+        // 🧹 تنظيف تلقائي قبل أي محاولة اتصال: المنتهي صلاحيته ومن بلغ حد الإخفاقات
+        runCatching { ProxyHealth.sweep("قبل الاتصال") }
         val p = pickWorkingProfile()
         if (userStopped) return
         ensureTun(s, force = true)
@@ -104,26 +105,51 @@ class LionVpnService : VpnService() {
         onConnected(p)
     }
 
-    private fun candidates(): List<ProxyProfile> {
-        val all = Store.profiles.value
-        val active = Store.activeProfile() ?: return all.take(1)
-        if (!Store.settings.value.failover) return listOf(active)
+    private fun usableProfiles(): List<ProxyProfile> {
         val now = System.currentTimeMillis()
-        return listOf(active) + all.filter { it.id != active.id && (it.expiry == 0L || it.expiry > now) }
+        return Store.profiles.value.filter { it.expiry == 0L || it.expiry > now }
     }
 
-    /** Tests candidates in order (active first, then fail-over list) and returns the first working one. */
-    private fun pickWorkingProfile(): ProxyProfile {
+    private fun candidates(): List<ProxyProfile> {
+        val usable = usableProfiles()
+        val active = Store.activeProfile()?.takeIf { it.expiry == 0L || it.expiry > System.currentTimeMillis() }
+            ?: return usable.take(1)
+        if (!Store.settings.value.failover) return listOf(active)
+        return listOf(active) + usable.filter { it.id != active.id }
+    }
+
+    /**
+     * يختار بروكسياً للاتصال:
+     *  - خيار الانتقاء التلقائي مفعّل → فحص كل الصالح على التوازي واختيار الأسرع العامل وجعله نشطاً.
+     *  - وإلا → المسار اليدوي: النشط أولاً ثم البدائل بالترتيب.
+     * كل فحص يمرّ عبر [ProxyHealth] حتى تُحدَّث عدّادات الإخفاقات ويُطبَّق الحذف التلقائي.
+     */
+    private suspend fun pickWorkingProfile(): ProxyProfile {
+        if (userStopped) throw IllegalStateException("تم الإيقاف")
+        val s = Store.settings.value
+        if (s.autoPick) {
+            val usable = usableProfiles()
+            if (usable.isEmpty()) throw IllegalStateException("لا يوجد بروكسي صالح — أضف بروكسياً من تبويب «البروكسي»")
+            val batch = ProxyHealth.autoSelect(usable)
+            val winner = batch.bestId?.let { id -> Store.profiles.value.firstOrNull { it.id == id } }
+            if (winner != null) {
+                AppLog.add("الانتقاء التلقائي: ${winner.name} — ${batch.bestMs}ms من ${batch.tested} مرشّح")
+                return winner
+            }
+            throw IllegalStateException(
+                "الانتقاء التلقائي: لا بروكسي عامل من ${batch.tested}" +
+                    if (batch.removed > 0) " (حُذف ${batch.removed} تلقائياً)" else "",
+            )
+        }
         val list = candidates()
         if (list.isEmpty()) throw IllegalStateException("اختر ملف بروكسي أولاً")
         var firstErr: String? = null
         for (p in list) {
             if (userStopped) throw IllegalStateException("تم الإيقاف")
-            val r = ProxyTester.test(p)
-            AppLog.add("فحص ${p.name}: ${r.message}")
-            VpnState.latency.update { it + (p.id to (if (r.ok) r.ms else -1L)) }
-            if (r.ok) return p
-            if (firstErr == null) firstErr = "${p.name}: ${r.message}"
+            val o = ProxyHealth.testOne(p)
+            AppLog.add("فحص ${p.name}: ${o.message}")
+            if (o.ok) return p
+            if (firstErr == null) firstErr = "${p.name}: ${o.message}"
         }
         throw IllegalStateException("تعذر استخدام البروكسي — $firstErr")
     }
@@ -204,6 +230,8 @@ class LionVpnService : VpnService() {
     private fun onConnected(p: ProxyProfile) {
         com.star.wgauto.BondEngine.notifyTunnel("lion", true)
         VpnState.currentProfile.value = p.name
+        // نجاح الاتصال = نجاح فحص: تصفير عدّاد الإخفاقات لهذا البروكسي
+        Store.updateProfile(p.id) { it.copy(fails = 0) }
         VpnState.set(ConnState.CONNECTED)
         goForeground("متصل — ${p.name}")
         AppLog.add("متصل عبر ${p.name}")
@@ -263,8 +291,11 @@ class LionVpnService : VpnService() {
                 delay(20_000)
                 if (VpnState.state.value != ConnState.CONNECTED) continue
                 val engineOk = runCatching { TProxyService.TProxyIsRunning() }.getOrDefault(false)
-                val upstreamOk = engineOk && ProxyTester.quickCheck(p)
-                if (engineOk && upstreamOk) {
+                val proxyOk = engineOk && ProxyTester.quickCheck(p)
+                val upstreamOk = engineOk && proxyOk
+                // فحص الصحة الدوري يُحسب في نفس عدّاد الإخفاقات (والنجاح يصفّره) — دون حذف أثناء الاتصال
+                if (engineOk) ProxyHealth.note(p, proxyOk, 0L)
+                if (upstreamOk) {
                     fails = 0
                     continue
                 }

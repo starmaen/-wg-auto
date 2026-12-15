@@ -11,10 +11,17 @@ data class ProxyProfile(
     val username: String = "",
     val password: String = "",
     val expiry: Long = 0L, // end of the subscription (epoch millis), 0 = unknown
+    val fails: Int = 0, // consecutive failed tests (individual OR group) — reset by the first success
+    val lastMs: Long = 0L, // latency of the last test (-1 = failed, 0 = never tested)
+    val lastTest: Long = 0L, // epoch millis of the last test (0 = never tested)
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id).put("name", name).put("host", host).put("port", port)
         .put("username", username).put("password", password).put("expiry", expiry)
+        .put("fails", fails).put("lastMs", lastMs).put("lastTest", lastTest)
+
+    /** هل جُرِّب هذا البروكسي سابقاً؟ */
+    val tested: Boolean get() = lastTest > 0L
 
     companion object {
         fun fromJson(o: JSONObject) = ProxyProfile(
@@ -25,6 +32,9 @@ data class ProxyProfile(
             username = o.optString("username", ""),
             password = o.optString("password", ""),
             expiry = o.optLong("expiry", 0L),
+            fails = o.optInt("fails", 0),
+            lastMs = o.optLong("lastMs", 0L),
+            lastTest = o.optLong("lastTest", 0L),
         )
     }
 }
@@ -50,7 +60,15 @@ data class AppSettings(
     val advTransparent: Boolean = false,
     val advGuard: Boolean = true,
     val advIpv6Off: Boolean = false,
-)
+    // ---- الانتقاء والحذف التلقائي (Lion Proxi) ----
+    val autoPick: Boolean = true, // 🎯 فحص الكل واختيار الأسرع العامل عند كل اتصال
+    val autoPurge: Boolean = true, // 🧹 المفتاح الرئيسي للحذف التلقائي
+    val purgeExpired: Boolean = true, // حذف ما انتهت صلاحيته الزمنية
+    val purgeFailed: Boolean = true, // حذف من فشل failLimit اختبارات متتالية
+    val failLimit: Int = 3, // حد الإخفاقات المتتالية قبل الحذف (2–10)
+) {
+    val failLimitSafe: Int get() = failLimit.coerceIn(2, 10)
+}
 
 /** Days left until [expiry]: null = unknown, negative = expired. */
 fun daysLeft(expiry: Long): Long? =
