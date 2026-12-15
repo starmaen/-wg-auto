@@ -26,7 +26,7 @@ object ProxyImport {
             if (line.isBlank() || line.startsWith("#") ||
                 line.startsWith("//") || line.startsWith(";")) null
             else parseLine(line, "$source ${index + 1}")
-        }.distinctBy { "${it.host}:${it.port}:${it.username}" }
+        }.distinctBy { "${it.host}:${it.port}:${it.username}" }.toList()
     }
 
     private fun parseJson(raw: String, source: String): List<ProxyProfile>? =
