@@ -36,7 +36,7 @@ object Store {
         .lines().map { it.trim() }.filter { it.startsWith("https://") }.distinct()
 
     fun setProxyFeedUrls(urls: List<String>) {
-        prefs.edit().putString("proxy_feed_urls", urls.distinct().joinToString("\\n")).apply()
+        prefs.edit().putString("proxy_feed_urls", urls.distinct().joinToString("\n")).apply()
     }
 
     fun mergeImportedProfiles(imported: List<ProxyProfile>) {

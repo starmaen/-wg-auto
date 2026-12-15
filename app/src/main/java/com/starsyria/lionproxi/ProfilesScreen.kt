@@ -112,7 +112,8 @@ fun ProfilesScreen(modifier: Modifier = Modifier) {
             )
         }
         LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            item { WebshareCard() }\n            item { ProxySourcesCard() }
+            item { WebshareCard() }
+            item { ProxySourcesCard() }
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     TextButton(enabled = profiles.isNotEmpty(), onClick = {
