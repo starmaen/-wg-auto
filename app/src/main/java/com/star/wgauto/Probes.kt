@@ -618,8 +618,9 @@ object Probes {
         val payload = packetSize - if (ipv6) 48 else 28
         val cmd = "ping ${if (ipv6) "-6 " else ""}${if (iface != null) "-I $iface " else ""}" +
             "-c 1 -W 2 -M do -s $payload $host"
+        if (root) return RootTools.rootPing(cmd)   // جلسة روت واحدة بدل su لكل محاولة
         return try {
-            val pb = if (root) ProcessBuilder("su", "-c", cmd) else ProcessBuilder("sh", "-c", cmd)
+            val pb = ProcessBuilder("sh", "-c", cmd)
             pb.redirectErrorStream(true)
             val p = pb.start()
             val out = p.inputStream.bufferedReader().readText()

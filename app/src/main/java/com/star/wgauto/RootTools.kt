@@ -1,5 +1,6 @@
 package com.star.wgauto
 
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 /** أوامر الروت لتثبيت القيم المثلى (اختيارية). */
@@ -14,90 +15,99 @@ object RootTools {
         private set
 
     /**
-     * تنفيذ أمر بصلاحية الجذر.
-     *
-     * ملاحظات مهمة (سبب إصلاح هذا الملف):
-     * - القراءة من مخرجات العملية تجري في خيط منفصل، لأن `readText()` يحجب
-     *   حتى إغلاق المخرج؛ فإن انتظر su موافقة المستخدم على نافذة Magisk
-     *   يبقى النداء معلّقاً إلى الأبد ولا تُطبَّق المهلة إطلاقاً.
-     * - المهلة 20 ثانية (كانت 8) لأن أول نداء يفتح نافذة السماح وينتظر
-     *   ضغط المستخدم؛ المهلة القصيرة كانت تقتل الطلب وتُظهر «الروت غير متاح»
-     *   رغم أن الجهاز مروّت.
+     * جلسة روت واحدة دائمة: كل تشغيل لـ su يُظهر إشعار «تم منح الروت»، لذلك نفتح
+     * su مرة واحدة ونمرر له الأوامر عبر stdin بدل عملية جديدة لكل أمر.
      */
-    fun su(cmd: String, timeoutSec: Long = 20): Pair<Int, String> = try {
-        val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
-        val sb = StringBuilder()
-        val reader = Thread {
-            try {
-                p.inputStream.bufferedReader().use { r ->
-                    val buf = CharArray(4096)
-                    while (true) {
-                        val n = r.read(buf)
-                        if (n < 0) break
-                        sb.append(buf, 0, n)
-                    }
-                }
-            } catch (e: Exception) {
-            }
-        }
-        reader.isDaemon = true
-        reader.start()
-        val finished = p.waitFor(timeoutSec, TimeUnit.SECONDS)
-        if (!finished) {
-            try { p.destroy() } catch (e: Exception) {}
-        }
-        try { reader.join(1500) } catch (e: Exception) {}
-        val code = try { if (finished) p.exitValue() else -1 } catch (e: Exception) { -1 }
-        code to sb.toString()
-    } catch (e: Exception) {
-        -1 to ""
-    }
+    private class Shell {
+        private val process = ProcessBuilder("su").redirectErrorStream(true).start()
+        private val input = process.outputStream.bufferedWriter()
+        private val lines = LinkedBlockingQueue<String>()
+        private val eof = String(charArrayOf('E', 'O', 'F'))
+        private var seq = 0
 
-    /** هل الجهاز مروّت والصلاحية ممنوحة؟ (نداء سريع — من خيط خلفي فقط). */
-    fun isRooted(): Boolean {
-        val (code, out) = su("id -u", 20)
-        val ok = code == 0 && out.trim().contains("0")
-        lastGranted = ok
-        return ok
-    }
-
-    /**
-     * طلب صلاحية الجذر صراحةً من مدير الروت (Magisk / KernelSU / SuperSU).
-     * أول نداء يفتح نافذة «السماح/الرفض»؛ لذلك يجب نداؤها من خيط خلفي
-     * (Dispatchers.IO) لا من خيط الواجهة، وبمهلة أطول تنتظر تفاعل المستخدم.
-     */
-    fun requestRoot(): Boolean {
-        val ok = try {
-            val p = ProcessBuilder("su", "-c", "id -u").redirectErrorStream(true).start()
-            val sb = StringBuilder()
+        init {
             val reader = Thread {
                 try {
-                    p.inputStream.bufferedReader().use { r ->
-                        val buf = CharArray(1024)
-                        while (true) {
-                            val n = r.read(buf)
-                            if (n < 0) break
-                            sb.append(buf, 0, n)
-                        }
-                    }
+                    process.inputStream.bufferedReader().forEachLine { lines.put(it) }
                 } catch (e: Exception) {
                 }
+                lines.put(eof)
             }
             reader.isDaemon = true
             reader.start()
-            val finished = p.waitFor(60, TimeUnit.SECONDS)
-            if (!finished) {
-                try { p.destroy() } catch (e: Exception) {}
-            }
-            try { reader.join(1500) } catch (e: Exception) {}
-            val code = try { if (finished) p.exitValue() else -1 } catch (e: Exception) { -1 }
-            code == 0 && sb.toString().trim().contains("0")
-        } catch (e: Exception) {
-            false
         }
+
+        /** null = انتهت المهلة أو ماتت الجلسة (يجب إغلاقها). */
+        fun run(cmd: String, timeoutSec: Long): Pair<Int, String>? {
+            val mark = "__WGA_${++seq}__"
+            input.write("( $cmd\n) </dev/null 2>&1; echo \"$mark $?\"\n")
+            input.flush()
+            val out = StringBuilder()
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSec)
+            while (true) {
+                val line = lines.poll(end - System.nanoTime(), TimeUnit.NANOSECONDS) ?: return null
+                if (line === eof) return null
+                val i = line.indexOf(mark)
+                if (i >= 0) {
+                    out.append(line, 0, i)
+                    val code = line.substring(i + mark.length).trim().toIntOrNull() ?: -1
+                    return code to out.toString()
+                }
+                out.append(line).append('\n')
+            }
+        }
+
+        fun close() {
+            try { process.destroy() } catch (e: Exception) {}
+        }
+    }
+
+    private var shell: Shell? = null
+
+    /**
+     * تنفيذ أمر بصلاحية الجذر عبر الجلسة الدائمة.
+     * فتح الجلسة ينتظر حتى 60 ثانية لأن أول مرة تفتح نافذة السماح.
+     */
+    @Synchronized
+    fun su(cmd: String, timeoutSec: Long = 20): Pair<Int, String> {
+        return try {
+            val sh = shell ?: Shell().also { s ->
+                shell = s
+                if (s.run("true", 60)?.first != 0) throw IllegalStateException("no root")
+            }
+            sh.run(cmd, timeoutSec) ?: run { closeShell(); -1 to "" }
+        } catch (e: Exception) {
+            closeShell()
+            -1 to ""
+        }
+    }
+
+    private fun closeShell() {
+        shell?.close()
+        shell = null
+    }
+
+    /** فحص MTU بالروت: true وصلت، false لم تصل، null الأمر غير مدعوم. */
+    fun rootPing(cmd: String): Boolean? {
+        val (code, out) = su(cmd, 8)
+        val low = out.lowercase()
+        return when {
+            code == 0 -> true
+            "invalid option" in low || "unknown option" in low || "usage" in low || "not found" in low -> null
+            else -> false
+        }
+    }
+
+    /** هل الجهاز مروّت والصلاحية ممنوحة؟ (من خيط خلفي فقط). */
+    fun isRooted(): Boolean {
+        val (code, out) = su("id -u")
+        val ok = code == 0 && out.trim() == "0"
         lastGranted = ok
         return ok
     }
+
+    /** طلب الصلاحية صراحةً (من خيط خلفي). */
+    fun requestRoot(): Boolean = isRooted()
 
     fun getIfaceMtu(iface: String): Int? {
         if (!ifaceRe.matches(iface)) return null
