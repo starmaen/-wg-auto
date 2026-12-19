@@ -104,12 +104,21 @@ class WifiAutoService : Service() {
             )
             return
         }
-        val autoSaved = app.store.wifiSaved.value.filter { it.auto }
+                // شبكات النظام المحفوظة تُقرأ بالروت: كلمات السر يغيّرها برنامج خارجي باستمرار،
+        // فنعيد القراءة دورياً (كل 4 دورات ≈ دقيقة) ونحدّث المخزون قبل كل محاولة اتصال.
+        if (tick % 4 == 0 || rootSaved.isEmpty()) {
+            val fresh = try { RootWifiStore.readAll() } catch (e: Exception) { emptyList() }
+            if (fresh.isNotEmpty()) {
+                rootSaved = fresh
+                mergeRootSaved(fresh)
+            }
+        }
+        val autoSaved = autoTargets()
         if (autoSaved.isEmpty()) {
             WifiAuto.state.value = WifiAuto.state.value.copy(
                 connectedSsid = WifiAuto.currentSsid(),
                 networks = emptyList(),
-                lastEvent = "أضف شبكة وفعّل «تلقائي» ليعمل الاتصال التلقائي"
+                lastEvent = "لا شبكات محفوظة — اضغط «قراءة كلمات السر بالروت» أو أضف شبكة يدوياً"
             )
             return
         }
@@ -142,6 +151,38 @@ class WifiAutoService : Service() {
         } else {
             WifiAuto.state.value = WifiAuto.state.value.copy(connectedSsid = current)
         }
+    }
+
+        private var rootSaved: List<RootWifiStore.Entry> = emptyList()
+
+    /** يدمج شبكات النظام المقروءة بالروت في المخزون (كلمة السر الأحدث تفوز). */
+    private fun mergeRootSaved(list: List<RootWifiStore.Entry>) {
+        val cur = app.store.wifiSaved.value
+        val bySsid = cur.associateBy { it.ssid }.toMutableMap()
+        var changed = false
+        for (e in list) {
+            val old = bySsid[e.ssid]
+            if (old == null) {
+                bySsid[e.ssid] = SavedWifi(e.ssid, e.password, e.open, true)
+                changed = true
+            } else if (old.password != e.password || old.open != e.open) {
+                bySsid[e.ssid] = old.copy(password = e.password, open = e.open)
+                changed = true
+            }
+        }
+        if (changed) app.store.updateWifiSaved { bySsid.values.toList() }
+    }
+
+    /** الشبكات المسموح بالاتصال التلقائي بها: المحفوظة في التطبيق + المقروءة بالروت. */
+    private fun autoTargets(): List<SavedWifi> {
+        val map = LinkedHashMap<String, SavedWifi>()
+        app.store.wifiSaved.value.filter { it.auto }.forEach { map[it.ssid] = it }
+        rootSaved.forEach { e ->
+            val old = map[e.ssid]
+            map[e.ssid] = if (old == null) SavedWifi(e.ssid, e.password, e.open, true)
+            else old.copy(password = e.password, open = e.open)
+        }
+        return map.values.toList()
     }
 
     private fun startForegroundWith(text: String) {
