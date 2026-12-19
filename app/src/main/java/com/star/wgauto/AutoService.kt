@@ -104,7 +104,8 @@ class AutoService : Service() {
             delay(15_000)
             tick++
             if (com.starsyria.lionproxi.VpnState.isActiveTunnel()) continue
-            app.engine.watchdog()
+                        app.engine.watchdog()
+            app.engine.flushPendingManual()
             val st = app.engine.status.value
             val s = app.store.settings.value
             if (st.running && st.connected && !st.busy) app.engine.healthCheck()
@@ -127,14 +128,14 @@ class AutoService : Service() {
             }
             if (st.running && !st.connected) {
                 // اليدوي: لا إعادة اتصال تلقائية إطلاقاً — المستخدم يشغّل ويفصل بيده
-                if (s.autoConfig) app.engine.autoReselect("إعادة محاولة")
+                                if (!app.engine.isManualMode()) app.engine.autoReselect("إعادة محاولة")
                 continue
             }
             minutes++
             if (s.periodMin > 0 && minutes >= s.periodMin) {
                 minutes = 0
                 // الدوري (نصف ساعة/ساعة): آلي فقط — يعيد الفحص ويبدّل للأفضل؛ اليدوي لا يُمس
-                if (st.running && s.autoConfig) app.engine.opportunisticCheck("فحص دوري")
+                                if (st.running && !app.engine.isManualMode()) app.engine.opportunisticCheck("فحص دوري")
                 else if (!st.running && s.backgroundScan) app.engine.scanNetwork("فحص دوري")
             }
         }
