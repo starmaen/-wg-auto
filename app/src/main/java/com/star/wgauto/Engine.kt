@@ -110,8 +110,22 @@ class Engine(ctx: Context, private val store: Store) {
     @Volatile
     private var dnsChangeCooldownUntil = 0L
 
+        /**
+     * الوضع اليدوي (فعل المستخدم): يُرفع عند connectManual ويُخفض عند start/stop —
+     * مستقل تماماً عن إعداد autoConfig الذي يحكم اختيار الكونفيجات فقط.
+     */
+    @Volatile
+    private var manualHold = false
+
+    /** اختيار يدوي وصل أثناء انشغال المحرك — يُنفَّذ فور انتهاء العملية الحالية. */
+    @Volatile
+    private var pendingManualId: String? = null
+
     /** الوضع اليدوي: المستخدم وحده يشغّل ويفصل — ممنوع أي لمس تلقائي للنفق. */
-    private fun isManual() = !store.settings.value.autoConfig
+    private fun isManual() = manualHold
+
+    /** للخدمة: الوضع اليدوي النشط — لا إعادة اتصال تلقائية. */
+    fun isManualMode(): Boolean = manualHold
 
     /** عدّاد الفشل المتتالي + موعد إعادة المحاولة (backoff بدل الحجب الثابت). */
     @Volatile
@@ -449,7 +463,9 @@ class Engine(ctx: Context, private val store: Store) {
     }
 
     // ---------- تشغيل / إيقاف ----------
-    fun start() {
+        fun start() {
+        manualHold = false
+        pendingManualId = null
         scanJob?.cancel()
         healthFails = 0
         failCount = 0
@@ -483,7 +499,9 @@ class Engine(ctx: Context, private val store: Store) {
      * النفق ونحدّث الحالة فوراً وبشكل متزامن، ثم ننظّف ما تبقى في الخلفية بلا أي انتظار من
      * المستخدم.
      */
-    fun stop() {
+        fun stop() {
+        manualHold = false
+        pendingManualId = null
         down()
         BondEngine.notifyTunnel("wg", false)
         if (killSwitchApplied) {
@@ -512,7 +530,9 @@ class Engine(ctx: Context, private val store: Store) {
      * واستعادة DNS الخاص للنظام إلى ما كان عليه قبل أي تدخّل من التطبيق.
      */
     /** إغلاق فوري من الواجهة؛ التنظيف الكامل (الروت، DNS) يتابع في الخلفية بلا انتظار. */
-    fun shutdownAll(onDone: () -> Unit) {
+        fun shutdownAll(onDone: () -> Unit) {
+        manualHold = false
+        pendingManualId = null
         down()
         BondEngine.notifyTunnel("wg", false)
         if (killSwitchApplied || RootTools.killSwitchActive()) {
@@ -593,8 +613,17 @@ class Engine(ctx: Context, private val store: Store) {
      * لا يقارن بغيره ولا يرتّب أحداً. من يمرّر TCP يُثبَّت (ولو بتحذير)،
      * والفشل هنا يعني سبباً حقيقياً فقط: انتهاء/إبطال المفتاح أو انقطاع الشبكة.
      */
-    fun connectManual(cfgId: String) {
-        if (status.value.busy) return
+        fun connectManual(cfgId: String) {
+        // الوضع اليدوي يُفعَّل بفعل المستخدم نفسه (لا بإعداد autoConfig)
+        manualHold = true
+        if (status.value.busy) {
+            // لا نبتلع الضغطة بصمت: تُحفظ وتُنفَّذ فور انتهاء العملية الحالية
+            pendingManualId = cfgId
+            status.update { it.copy(message = "اختيارك محفوظ — سيُنفَّذ فور انتهاء العملية الحالية…") }
+            log("⏳ اختيار يدوي وصل أثناء الانشغال — سيُنفَّذ بعده فوراً")
+            return
+        }
+        pendingManualId = null
         runJob?.cancel()
         runJob = scope.launch {
             mutex.withLock {
@@ -606,7 +635,20 @@ class Engine(ctx: Context, private val store: Store) {
                     cooldownUntil = now() + if (status.value.connected) 20_000 else 30_000
                 }
             }
+            flushPendingManual()
         }
+    }
+
+        /** ينفّذ اختياراً يدوياً وصل أثناء انشغال المحرك — مرة واحدة فقط. */
+    fun flushPendingManual() {
+        val id = pendingManualId ?: return
+        pendingManualId = null
+        if (status.value.busy) {
+            pendingManualId = id
+            return
+        }
+        log("▶ تنفيذ الاختيار اليدوي المؤجَّل")
+        connectManual(id)
     }
 
     private suspend fun connectManualImpl(cfgId: String) {
@@ -1300,9 +1342,14 @@ class Engine(ctx: Context, private val store: Store) {
             setProgress("تثبيت ${cfg.name} (MTU $label)…")
             var ips: List<String> = if (ownDns) emptyList() else dns
             for (round in 0..1) {
-                val v = bringUp(cfg, m, ips, appOnly = false) ?: break
-                delay(800)
-                val lat = Probes.quickAlive(v.network, 3000)
+                                val v = bringUp(cfg, m, ips, appOnly = false) ?: break
+                // بدل انتظار أعمى 800ms: استقصاء جاهزية TCP عبر النفق حتى 3 ثوانٍ
+                var lat: Int? = null
+                val readyUntil = now() + 3000
+                while (lat == null && now() < readyUntil) {
+                    lat = Probes.quickAlive(v.network, 1200)
+                    if (lat == null) delay(250)
+                }
                 if (lat == null) {
                     log("✗ MTU $label: لا يتصل TCP عبر النفق")
                     break
@@ -1323,9 +1370,10 @@ class Engine(ctx: Context, private val store: Store) {
                         (dnsStat0?.let { "✔ ${it.median}ms" } ?: "✗") + " • MTU $label"
                     return Verified(v, null, lat, effMtu, ips, diag0)
                 }
-                if (direct != null && exit.ip == direct.ip) {
-                    log("✗ الـ IP لم يتغيّر (${exit.ip}) — النفق لا يحمل الحركة")
-                    return null
+                                if (direct != null && exit.ip == direct.ip) {
+                    // قد تكون مشكلة MTU: نجرّب الدرجة التالية بدل إسقاط الكونفيج كلياً
+                    log("✗ الـ IP لم يتغيّر (${exit.ip}) — النفق لا يحمل الحركة، تجربة الدرجة التالية")
+                    break
                 }
                 val dnsStat = Probes.systemResolveStat(v.network, 1)
                 if (dnsStat == null && round == 0 && !ownDns) {
@@ -1372,8 +1420,8 @@ class Engine(ctx: Context, private val store: Store) {
             if (direct != null && exit != null && exit.ip == direct.ip) {
                 return Probe(null, effMtu, lat, exit, "الـ IP لم يتغيّر — لا يحمل الحركة")
             }
-            // عينات الجودة للمعادلة (3 عينات سريعة تكفي للترتيب)
-            val st = Probes.tcpStat(v.network, 3)
+                        // عينات الجودة للمعادلة (5 عينات: تذبذب/فقد أدق للترتيب)
+            val st = Probes.tcpStat(v.network, 5)
             val sameCountry = direct != null && exit?.loc?.isNotEmpty() == true &&
                 exit.loc.equals(direct.loc, ignoreCase = true)
             return Probe(
