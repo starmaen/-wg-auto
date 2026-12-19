@@ -33,13 +33,22 @@ class BootReceiver : BroadcastReceiver() {
         } catch (e: Exception) {
             false
         }
-        if (!wantOvpn && !wantScan && !wantBond) return
+        // خدمة الاتصال التلقائي بالواي فاي مستقلة أيضاً
+        val wantWifi = try {
+            store.prefGet("wifiAutoEnabled") == "1"
+        } catch (e: Exception) {
+            false
+        }
+        if (!wantOvpn && !wantScan && !wantBond && !wantWifi) return
         try {
             if (wantOvpn || wantScan) {
                 ContextCompat.startForegroundService(app, Intent(app, AutoService::class.java))
             }
             if (wantBond) {
                 ContextCompat.startForegroundService(app, Intent(app, BondService::class.java))
+            }
+            if (wantWifi) {
+                ContextCompat.startForegroundService(app, Intent(app, WifiAutoService::class.java))
             }
         } catch (e: Exception) {
             // أندرويد 12+: البدء من الخلفية ممنوع — إشعار استعادة بضغطة
