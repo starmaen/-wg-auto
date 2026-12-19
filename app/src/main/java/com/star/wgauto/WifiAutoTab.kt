@@ -96,6 +96,45 @@ fun WifiAutoTab(app: WgApp) {
         }
     }
 
+        /** يقرأ شبكات النظام المحفوظة (وكلمات سرها) بالروت ويدمجها في «شبكاتي». */
+    fun doRootRead() {
+        if (st.busy) return
+        WifiAuto.state.value = WifiAuto.state.value.copy(
+            busy = true, lastEvent = "جارٍ قراءة كلمات السر بالروت…"
+        )
+        scope.launch {
+            val rootOk = withContext(Dispatchers.IO) { RootTools.requestRoot() }
+            rootState = rootOk
+            if (!rootOk) {
+                WifiAuto.state.value = WifiAuto.state.value.copy(
+                    busy = false, lastEvent = "الروت غير ممنوح — امنح التطبيق صلاحية الجذر"
+                )
+                return@launch
+            }
+            val n = withContext(Dispatchers.IO) {
+                val list = try { RootWifiStore.readAll() } catch (e: Exception) { emptyList() }
+                if (list.isNotEmpty()) {
+                    app.store.updateWifiSaved { cur ->
+                        val bySsid = cur.associateBy { it.ssid }.toMutableMap()
+                        for (e in list) {
+                            val old = bySsid[e.ssid]
+                            bySsid[e.ssid] = if (old == null) SavedWifi(e.ssid, e.password, e.open, true)
+                            else old.copy(password = e.password, open = e.open)
+                        }
+                        bySsid.values.toList()
+                    }
+                }
+                list.size
+            }
+            WifiAuto.state.value = WifiAuto.state.value.copy(
+                busy = false,
+                lastEvent = if (n > 0) "قُرئت $n شبكة من النظام بالروت — ستُستخدم للاتصال التلقائي"
+                else "لم أجد شبكات محفوظة في النظام — تأكد من صلاحية الروت"
+            )
+            toast(if (n > 0) "قُرئت $n شبكة من النظام" else "لا شبكات مقروءة")
+        }
+    }
+
     fun doConnect(e: SavedWifi) {
         if (st.busy) return
         WifiAuto.state.value = WifiAuto.state.value.copy(busy = true, lastEvent = "جارٍ الاتصال بـ ${e.ssid}…")
@@ -217,7 +256,14 @@ fun WifiAutoTab(app: WgApp) {
                     onClick = { doScan() },
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(if (st.scanning) "⏳ جارٍ فحص الشبكات…" else "🔍 فحص الشبكات المتوفرة الآن")
+                                        Text(if (st.scanning) "⏳ جارٍ فحص الشبكات…" else "🔍 فحص الشبكات المتوفرة الآن")
+                }
+                OutlinedButton(
+                    enabled = !rootBusy && !st.busy && !st.scanning,
+                    onClick = { doRootRead() },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (st.busy) "⏳ جارٍ القراءة…" else "🔑 قراءة كلمات السر بالروت")
                 }
             }
         }
