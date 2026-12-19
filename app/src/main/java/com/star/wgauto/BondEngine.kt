@@ -1108,7 +1108,12 @@ class BondEngine(private val ctx: Context) {
             cf.configure(u, t)
             val policy = tunnelPolicy()
             if (policy != null && policy.isEmpty()) {
-                state.update { it.copy(cfReady = false, cfMsg = "⏸ موقوف — نفق كامل") }
+                // نفق كامل: أغلق أي قناة قائمة فعلاً — تركها مفتوحة يعني خروجاً عبر
+                // الشبكة الفيزيائية (bindSocket) وتجاوزاً للنفق. ensureChannel يعيد فتحها لاحقاً.
+                if (cf.anyHealthy() || cf.streamCount() > 0) cf.closeAll()
+                state.update {
+                    it.copy(cfReady = false, cfStreams = 0, cfMsg = "⏸ موقوف — نفق كامل")
+                }
                 return
             }
             for (l in links) cf.ensureChannel(l.label, l.net, scope) { app.engine.log(it) }
