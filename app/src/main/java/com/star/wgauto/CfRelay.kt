@@ -330,9 +330,10 @@ class CfRelay {
     /** تحديث الإعدادات؛ أي تغيّر يعيد بناء القنوات. */
     fun configure(rawUrl: String, rawToken: String): Boolean {
         val u = normalizeWs(rawUrl)
-        val changed = u != url || rawToken != token
+        val t = rawToken.trim()   // لصق الرمز مع سطر جديد/مسافة كان يُفشل المصادقة (403)
+        val changed = u != url || t != token
         url = u
-        token = rawToken
+        token = t
         if (changed) closeAll()
         return changed
     }
