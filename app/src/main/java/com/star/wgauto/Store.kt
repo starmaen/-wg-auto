@@ -17,6 +17,7 @@ class Store(ctx: Context) {
     val extra = MutableStateFlow(loadExtra())
     val extraUpdatedAt = MutableStateFlow(sp.getLong("extraUpdatedAt", 0L))
     val extraSourcesFlow = MutableStateFlow(loadExtraSources())
+    val wifiSaved = MutableStateFlow(loadWifiSaved())
 
     init {
         // أول تشغيل: مصادر مجانية جاهزة بدل تبويب فارغ
@@ -327,6 +328,37 @@ class Store(ctx: Context) {
     fun setExtraUpdatedAt(t: Long) {
         extraUpdatedAt.value = t
         sp.edit().putLong("extraUpdatedAt", t).apply()
+    }
+
+    // ---------- شبكات الواي فاي المحفوظة للاتصال التلقائي ----------
+    fun updateWifiSaved(f: (List<SavedWifi>) -> List<SavedWifi>) {
+        wifiSaved.value = f(wifiSaved.value)
+        val a = JSONArray()
+        wifiSaved.value.forEach {
+            a.put(
+                JSONObject().put("ssid", it.ssid).put("password", it.password)
+                    .put("open", it.open).put("auto", it.auto)
+            )
+        }
+        sp.edit().putString("wifiSaved", a.toString()).apply()
+    }
+
+    private fun loadWifiSaved(): List<SavedWifi> {
+        val s = sp.getString("wifiSaved", null) ?: return emptyList()
+        return try {
+            val a = JSONArray(s)
+            (0 until a.length()).map {
+                val o = a.getJSONObject(it)
+                SavedWifi(
+                    ssid = o.getString("ssid"),
+                    password = o.optString("password", ""),
+                    open = o.optBoolean("open", false),
+                    auto = o.optBoolean("auto", true)
+                )
+            }
+        } catch (e: Exception) {
+            emptyList()
+        }
     }
 
     fun extraSources(): List<String> = extraSourcesFlow.value
