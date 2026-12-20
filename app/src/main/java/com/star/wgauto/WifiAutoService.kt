@@ -114,27 +114,34 @@ class WifiAutoService : Service() {
             }
         }
         val autoSaved = autoTargets()
-        if (autoSaved.isEmpty()) {
+        if (autoSaved.isEmpty() && tick % 8 != 0) {
+            // لا شبكات محفوظة: نكتفي بتحديث حالة الاتصال دون فحص مستمر
             WifiAuto.state.value = WifiAuto.state.value.copy(
                 connectedSsid = WifiAuto.currentSsid(),
-                networks = emptyList(),
                 lastEvent = "لا شبكات محفوظة — اضغط «قراءة كلمات السر بالروت» أو أضف شبكة يدوياً"
             )
             return
         }
         // تشغيل الواي فاي إن كان مطفأً
         if (!WifiAuto.wifiReady()) {
-            RootTools.su("cmd wifi set-wifi-enabled enabled 2>/dev/null || svc wifi enable", 10)
+            WifiAuto.enableWifi()
             delay(3000)
         }
         val current = WifiAuto.currentSsid()
         // المسح كل 3 دورات (~45 ثانية) لتقليل البطارية وتجاوز حدّ المسح في أندرويد
-        if (tick % 3 == 0 || WifiAuto.state.value.networks.isEmpty()) {
+        if (tick % 3 == 0) {
             WifiAuto.state.value = WifiAuto.state.value.copy(scanning = true)
             val nets = WifiAuto.scan()
             WifiAuto.state.value = WifiAuto.state.value.copy(
                 networks = nets, scanning = false, connectedSsid = current
             )
+        }
+        if (autoSaved.isEmpty()) {
+            WifiAuto.state.value = WifiAuto.state.value.copy(
+                connectedSsid = current,
+                lastEvent = "لا شبكات محفوظة — اضغط «قراءة كلمات السر بالروت» أو أضف شبكة يدوياً"
+            )
+            return
         }
         val target = WifiAuto.bestAutoTarget(autoSaved, WifiAuto.state.value.networks, current)
         if (target != null) {

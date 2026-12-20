@@ -81,7 +81,7 @@ fun WifiAutoTab(app: WgApp) {
             }
             val res = withContext(Dispatchers.IO) {
                 if (!WifiAuto.wifiReady()) {
-                    RootTools.su("cmd wifi set-wifi-enabled enabled 2>/dev/null || svc wifi enable", 10)
+                    WifiAuto.enableWifi()
                     Thread.sleep(2500)
                 }
                 val nets = WifiAuto.scan()
@@ -322,7 +322,10 @@ fun WifiAutoTab(app: WgApp) {
                             Text(e.ssid, style = MaterialTheme.typography.bodyMedium)
                             Text(
                                 (if (e.open) "شبكة مفتوحة — مسموح بها" else "محمية بكلمة سر") +
-                                    (if (e.auto) " • اتصال تلقائي" else " • تلقائي متوقف"),
+                                    (if (e.auto) " • اتصال تلقائي" else " • تلقائي متوقف") +
+                                    (if (st.networks.isNotEmpty())
+                                        (if (st.networks.any { it.ssid == e.ssid }) " • 🟢 متوفرة الآن" else " • ⚪ غير متوفرة الآن")
+                                    else ""),
                                 style = MaterialTheme.typography.bodySmall
                             )
                         }
