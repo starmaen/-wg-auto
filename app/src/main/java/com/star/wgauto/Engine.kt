@@ -1254,14 +1254,9 @@ class Engine(ctx: Context, private val store: Store) {
         }
     }
 
-    private fun down() {
+        private fun down() {
         lastOwnChange = now()
-        try {
-            backend.setState(tunnel, Tunnel.State.DOWN, null)
-        } catch (e: Exception) {
-            // تجاهل
-        }
-        lastOwnChange = now()
+        backend.setState(tunnel, Tunnel.State.DOWN, null)
     }
 
     /**
