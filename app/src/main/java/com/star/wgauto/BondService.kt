@@ -19,7 +19,7 @@ import kotlinx.coroutines.launch
 
 /**
  * خدمة أمامية مستقلة للدمج الذكي (SmartBond):
- * توزيع اتصالات TCP بين الواي فاي وبيانات الجوال بالروت، مع إشعار حالة حي،
+ * توزيع اتصالات TCP بين الواي فاي وكل شرائح الجوال بالروت، مع إشعار حالة حي،
  * توقف مؤقت تلقائي عند وجود نفق VPN واستئناف فور إيقافه، وعودة مع الإقلاع.
  *
  * مستقلة تماماً عن AutoService: إيقاف أي منهما لا يمس الآخر ولا الأنفاق.
@@ -70,8 +70,14 @@ class BondService : Service() {
     }
 
     private fun textFor(st: BondState): String = when (st.mode) {
-        "running" ->
-            "دمج نشط: واي فاي ${st.wifiWeightPct}% ↔ بيانات ${100 - st.wifiWeightPct}% • اتصالات نشطة ${st.activeConns}"
+        "running" -> {
+            val parts = st.links.filter { it.enabled }
+                .joinToString(" ↔ ") { "${it.title.removeSuffix(" 🌍")} ${it.sharePct}%" }
+            if (parts.isEmpty())
+                "دمج نشط • اتصالات نشطة ${st.activeConns}"
+            else
+                "دمج نشط: $parts • اتصالات نشطة ${st.activeConns}"
+        }
         "paused" -> "متوقف مؤقتاً — نفق VPN نشط (استئناف تلقائي)"
         "error" -> st.errorMsg.ifEmpty { "خطأ في خدمة الدمج" }
         "starting" -> "جارٍ تشغيل الدمج…"
