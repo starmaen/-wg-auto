@@ -100,7 +100,8 @@ data class BondState(
  * 5) فتح الاتصال بسباق (happy eyeballs) عبر كل الشبكات: الأفضل أولاً ثم البدائل بفاصل 250ms.
  * 6) QUIC: حجب UDP/443 لتطبيقات المستخدم فيعود كروم/يوتيوب إلى TCP المشمول بالدمج.
  * 7) حارس استقرار، وطلب شبكة كل شريحة (TelephonyNetworkSpecifier) حتى لا يسقطها أندرويد.
- * 8) أولوية النفق: عند ظهور أي VPN تُزال قاعدتا التحويل والحجب فقط وتعودان عند إيقافه.
+ * 8) مع VPN: مرور النفق (‎-o tun+‎ ومقابس protect) لا يدخل الموزّع أبداً فيبقى داخل VPN؛
+ *    والدمج لا يتوقف مع VPN خارجي ويعمل لما يخرج خارجه فقط (تطبيقات مستثناة/نفق مقسّم).
  */
 class BondEngine(private val ctx: Context) {
 
@@ -316,6 +317,7 @@ class BondEngine(private val ctx: Context) {
                             else -> "error"
                         },
                         lastEvent = when {
+                            live && externalVpnActive() -> "▶ الدمج يعمل — VPN نشط (مروره داخل النفق)"
                             live && !policy0.isNullOrEmpty() -> "▶ الدمج يعمل مع النفق المقسّم"
                             live -> "▶ الدمج يعمل"
                             fullPause -> "⏸ نفق VPN كامل — الدمج موقوف مؤقتاً"
@@ -426,6 +428,11 @@ class BondEngine(private val ctx: Context) {
             "iptables -t nat -N $CHAIN 2>/dev/null",
             "iptables -t nat -F $CHAIN",
             "iptables -t nat -A $CHAIN -o lo -j RETURN",
+            // مرور VPN (أي نفق tun+) يبقى داخل النفق ولا يمرّ عبر الموزّع
+            "iptables -t nat -A $CHAIN -o tun+ -j RETURN",
+            // المقابس المحميّة من VPN (VpnService.protect) تخرج كما هي — أهمها مقبس النفق نفسه
+            "iptables -t nat -A $CHAIN -m mark --mark 0x20000/0x20000 -j RETURN",
+            "iptables -t nat -A $CHAIN -m mark --mark 0x40000000/0x40000000 -j RETURN",
             "iptables -t nat -A $CHAIN -d 10.0.0.0/8 -j RETURN",
             "iptables -t nat -A $CHAIN -d 172.16.0.0/12 -j RETURN",
             "iptables -t nat -A $CHAIN -d 192.168.0.0/16 -j RETURN",
@@ -468,6 +475,9 @@ class BondEngine(private val ctx: Context) {
             "iptables -t filter -N $QCHAIN 2>/dev/null",
             "iptables -t filter -F $QCHAIN",
             "iptables -t filter -A $QCHAIN -o lo -j RETURN",
+            "iptables -t filter -A $QCHAIN -o tun+ -j RETURN",
+            "iptables -t filter -A $QCHAIN -m mark --mark 0x20000/0x20000 -j RETURN",
+            "iptables -t filter -A $QCHAIN -m mark --mark 0x40000000/0x40000000 -j RETURN",
             "iptables -t filter -A $QCHAIN -d 10.0.0.0/8 -j RETURN",
             "iptables -t filter -A $QCHAIN -d 172.16.0.0/12 -j RETURN",
             "iptables -t filter -A $QCHAIN -d 192.168.0.0/16 -j RETURN",
@@ -765,7 +775,7 @@ class BondEngine(private val ctx: Context) {
      */
     private suspend fun connectBest(host: String, port: Int, order: List<Link>): Upstream? {
         if (order.isEmpty()) return null
-        val useRelay = relayEnabled()
+        val useRelay = relayEnabled() && !externalVpnActive()
         val winner = CompletableDeferred<Upstream?>()
         val gates = List(order.size) { CompletableDeferred<Unit>() }
         val pending = AtomicInteger(order.size)
@@ -1184,6 +1194,8 @@ class BondEngine(private val ctx: Context) {
 
     private suspend fun measureLinks() {
         measureLock.withLock {
+            // VPN خارجي: لا نُرسل أي قياس عبر الشبكات الفيزيائية (كان سيخرج خارج النفق)
+            if (externalVpnActive()) return@withLock
             refreshLinks()
             val cur = links
             val curLabels = cur.map { it.label }.toSet()
@@ -1245,10 +1257,10 @@ class BondEngine(private val ctx: Context) {
         measureJob = scope.launch {
             while (isActive) {
                 try {
-                    measureLinks()
+                    if (!externalVpnActive()) measureLinks()
                 } catch (e: Exception) {
                 }
-                // أثناء النفق: قياس أهدأ (60s) لتوفير البطارية — والقنوات المُشفَّرة تبقى حيّة
+                // أثناء النفق الداخلي: قياس أهدأ (60s) لتوفير البطارية
                 delay(if (tunnelPolicy() == null) 20_000L else 60_000L)
             }
         }
@@ -1322,14 +1334,29 @@ class BondEngine(private val ctx: Context) {
                     }
                 } else if (hookApplied && tick % 3 == 0) {
                     // حارس القواعد: بعض الرومات/السكربتات تمسح قواعد iptables
-                    if (RootTools.su("iptables -t nat -C OUTPUT -j $CHAIN").first != 0) {
+                    val hookMissing = RootTools.su("iptables -t nat -C OUTPUT -j $CHAIN").first != 0
+                    val tunRuleMissing = RootTools.su("iptables -t nat -S $CHAIN | grep -q -- '-o tun+'").first != 0
+                    if (hookMissing || tunRuleMissing) {
                         app.engine.log("🔗 ↻ قاعدة التحويل اختفت — أُعيد تركيبها")
-                        if (RootTools.su("iptables -t nat -S $CHAIN | grep -q 'REDIRECT --to-ports $PORT'").first != 0) {
+                        val chainOk = RootTools.su(
+                            "iptables -t nat -S $CHAIN | grep -q 'REDIRECT --to-ports $PORT' && " +
+                                "iptables -t nat -S $CHAIN | grep -q -- '-o tun+'"
+                        ).first == 0
+                        if (!chainOk) {
                             applyRules(uid, appliedSplit ?: emptyList())
                             quicReady = try { applyQuicRules(uid, appliedSplit ?: emptyList()) } catch (e: Exception) { false }
                         }
                         insertHook()
                     }
+                }
+                // VPN خارجي: لا نوقف الدمج — قاعدة ‎-o tun+ تُبقي مرور VPN داخل النفق،
+                // والدمج يخدم فقط ما يخرج خارجه (تطبيقات مستثناة من VPN أو نفق مقسّم)
+                val extVpn = externalVpnActive()
+                val vpnNote = "🔒 VPN نشط — مروره داخل النفق، والدمج لما يخرج خارجه"
+                if (extVpn && state.value.lastEvent != vpnNote) {
+                    state.update { it.copy(lastEvent = vpnNote) }
+                } else if (!extVpn && state.value.lastEvent.startsWith("🔒 VPN")) {
+                    state.update { it.copy(lastEvent = "▶ الدمج يعمل") }
                 }
                 if (cellCb == null && tick % 15 == 0) {
                     requestCell()
@@ -1382,12 +1409,17 @@ class BondEngine(private val ctx: Context) {
             }
             cf.configure(u, t)
             val policy = tunnelPolicy()
-            if (policy != null && policy.isEmpty()) {
-                // نفق كامل: أغلق أي قناة قائمة فعلاً — تركها مفتوحة يعني خروجاً عبر
-                // الشبكة الفيزيائية (bindSocket) وتجاوزاً للنفق. ensureChannel يعيد فتحها لاحقاً.
+            val extVpn = externalVpnActive()
+            if ((policy != null && policy.isEmpty()) || extVpn) {
+                // نفق كامل أو VPN خارجي: أغلق أي قناة قائمة فعلاً — تركها مفتوحة يعني
+                // خروج اتصال عبر الشبكة الفيزيائية (bindSocket) خارج النفق.
+                // ensureChannel يعيد فتحها لاحقاً.
                 if (cf.anyHealthy() || cf.streamCount() > 0) cf.closeAll()
                 state.update {
-                    it.copy(cfReady = false, cfStreams = 0, cfMsg = "⏸ موقوف — نفق كامل")
+                    it.copy(
+                        cfReady = false, cfStreams = 0,
+                        cfMsg = if (extVpn) "⏸ موقوف — VPN نشط (لا اتصال خارج النفق)" else "⏸ موقوف — نفق كامل"
+                    )
                 }
                 return
             }
@@ -1402,23 +1434,31 @@ class BondEngine(private val ctx: Context) {
         }
     }
 
+    /** هل هناك VPN خارجي نشط (تطبيق آخر)؟ نفقنا الداخلي يُدار عبر sources. */
+    private fun externalVpnActive(): Boolean =
+        sources.isEmpty() && try {
+            NetUtil.all(cm).any { it.isVpn }
+        } catch (e: Exception) {
+            false
+        }
+
     /**
-     * سياسة الدمج بحسب الأنفاق الحالية:
-     *  null = لا نفق → الدمج يعمل كاملاً.
-     *  فارغة = نفق كامل (0.0.0.0/0) → إيقاف الدمج (لا يخرج شيء خارج النفق).
-     *  قائمة CIDRs = نفق مقسّم → يستمر الدمج لبقية الوجهات باستثناء وجهات النفق.
+     * سياسة النفق الداخلي فقط (wg/ovpn/xray):
+     *  null = لا نفق داخلي → الدمج يعمل كاملاً.
+     *  فارغة = نفق داخلي كامل (0.0.0.0/0) → إيقاف الدمج (كل المرور داخل النفق).
+     *  قائمة CIDRs = نفق داخلي مقسّم → يستمر الدمج لبقية الوجهات باستثناء وجهات النفق.
+     *
+     * VPN الخارجي لا يوقف الدمج: قاعدة iptables ‎-o tun+‎ (ومقابس protect المحميّة)
+     * تُبقي مرور VPN داخل النفق، فلا يخرج شيء خارجه، والدمج يخدم الباقي فقط.
      */
     private fun tunnelPolicy(): List<String>? {
-        try {
+        return try {
             if (sources.isNotEmpty()) {
                 // نفقنا (wg/ovpn/xray): المقسّم يُعلن عند الاتصال؛ ما دونه نفق كامل (سلوك آمن)
-                return wgSplit.ifEmpty { app.engine.splitAllowedIPv4() ?: emptyList() }
-            }
-            // نفق خارجي (أو نفق اختبار قيد التنفيذ) — أولوية مطلقة
-            if (NetUtil.all(cm).any { it.isVpn }) return emptyList()
+                wgSplit.ifEmpty { app.engine.splitAllowedIPv4() ?: emptyList() }
+            } else null
         } catch (e: Exception) {
-            return emptyList() // عند الشك: أوقف الدمج حفاظاً على النفق
+            emptyList() // عند الشك: أوقف الدمج حفاظاً على النفق
         }
-        return null
     }
 }
