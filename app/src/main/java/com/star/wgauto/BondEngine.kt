@@ -1,10 +1,15 @@
 package com.star.wgauto
 
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.TelephonyNetworkSpecifier
+import android.os.Build
+import android.telephony.SubscriptionInfo
+import android.telephony.SubscriptionManager
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,54 +40,66 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.thread
 import kotlin.concurrent.withLock
 
+/** إحصاءات شبكة واحدة (واي فاي / SIM1 / SIM2 …) كما تظهر في تبويب الدمج. */
+data class LinkStat(
+    val label: String,          // wifi / sim1 / sim2 / cell …
+    val title: String,          // الاسم المعروض
+    val iface: String,          // مثل wlan0 / rmnet_data1
+    val wifi: Boolean,
+    val enabled: Boolean,       // مشاركة في الدمج (يتحكم بها المستخدم)
+    val roaming: Boolean,       // تجوال
+    val rttMs: Int,             // -1 = غير متاحة
+    val capMbps: Double,        // السرعة الفعلية المقدّرة (أعلى من القياس والملاحظة الحيّة)
+    val liveMbps: Double,       // الحمل الحي الآن
+    val sharePct: Int,          // حصتها من التوزيع بحسب السرعة
+    val active: Int,            // اتصالات نشطة عليها الآن
+    val conns: Long,            // إجمالي الاتصالات التي خرجت منها
+    val bytes: Long             // إجمالي الحجم الذي مرّ عبرها
+)
+
 /** حالة خدمة الدمج كما تظهر في تبويب الدمج والإشعار. */
 data class BondState(
     val mode: String = "off",           // off / starting / running / paused / error
     val errorMsg: String = "",
     val wifiIface: String = "",         // مثل wlan0
-    val cellIface: String = "",         // مثل rmnet_data0
-    val wifiRttMs: Int = -1,            // آخر قياس كمون عبر الواي فاي (-1 = غير متاح)
-    val cellRttMs: Int = -1,            // آخر قياس كمون عبر البيانات
-    val wifiWeightPct: Int = 0,         // حصة الواي فاي من السعة المقاسة (0-100)
+    val cellIface: String = "",         // أول شبكة جوال (توافق قديم)
+    val wifiRttMs: Int = -1,
+    val cellRttMs: Int = -1,
+    val wifiWeightPct: Int = 0,         // مجموع حصة الواي فاي (0-100)
     val activeConns: Int = 0,           // اتصالات داخل الموزّع الآن
-    val connsWifi: Long = 0,            // إجمالي الاتصالات التي خرجت عبر الواي فاي
-    val connsCell: Long = 0,            // إجمالي الاتصالات التي خرجت عبر البيانات
+    val connsWifi: Long = 0,
+    val connsCell: Long = 0,            // مجموع كل شبكات الجوال
     val bytesWifi: Long = 0,
     val bytesCell: Long = 0,
-    val droppedConns: Long = 0,         // فشلت على الواجهتين معاً
+    val droppedConns: Long = 0,         // فشلت على كل الواجهات
     val lastEvent: String = "",
     val startedAt: Long = 0,
-    /** سعة مقاسة تقريبية (Mbps) لكل شبكة — تُستخدم في الجدولة. */
     val wifiMbps: Double = 0.0,
-    val cellMbps: Double = 0.0,
+    val cellMbps: Double = 0.0,         // مجموع سعات شبكات الجوال المفعّلة
     /** هل حجب UDP/443 (QUIC) مفعّل ليرجع التطبيق إلى TCP الذي يمر بالدمج. */
     val quicBlocked: Boolean = false,
     /** عدد نطاقات النفق المقسّم المستثناة من التحويل (0 = لا استثناءات/نفق كامل). */
     val splitCidrs: Int = 0,
     /** الدمج المُشفَّر عبر مُرحّل كلود فلاير: هل قناة واحدة على الأقل جاهزة. */
     val cfReady: Boolean = false,
-    /** حالة/خطأ قنوات كلود فلاير للعرض في التبويب. */
     val cfMsg: String = "",
-    /** تدفّقات مفتوحة عبر القنوات المُشفَّرة الآن. */
-    val cfStreams: Int = 0
+    val cfStreams: Int = 0,
+    /** كل الشبكات المكتشفة (واي فاي + كل شريحة جوال) بإحصاءاتها. */
+    val links: List<LinkStat> = emptyList()
 )
 
 /**
- * SmartBond — دمج الواي فاي وبيانات الجوال على مستوى الاتصال (وليس الحزمة الواحدة).
+ * SmartBond — دمج عدد غير محدود من الشبكات (واي فاي + شريحة/شريحتا جوال) على مستوى الاتصال.
  *
  * الفكرة العملية (بلا سيرفر خارجي وبلا MPTCP):
  * 1) الروت يحوّل (REDIRECT) اتصالات TCP الجديدة إلى موزّع محلي 127.0.0.1:PORT.
- * 2) الوجهة الأصلية تُقرأ من nf_conntrack عبر عملية روت دائمة واحدة (مفلترة على اتصالاتنا فقط،
- *    مع تحوّل تلقائي للوضع الكامل إن لم تُحل الوجهة).
- * 3) الجدولة: «أقل ازدحاماً بالنسبة للسعة» (weighted least-connections) بسعة مقاسة فعلياً
- *    (تحميل قصير + مراقبة المعدل الفعلي)، لا بالكمون وحده.
- * 4) ثبات الوجهة (affinity): اتصالات نفس المضيف تخرج من نفس الشبكة لمدة 45 ثانية
- *    لتفادي كسر جلسات المرتبطة بالـIP، مع تدفّق للشبكة الأخرى عند التحميلات المتعددة.
- * 5) فتح الاتصال بسباق (شبيه happy eyeballs): الأفضل أولاً ثم البديل بعد 250ms أو فور فشل الأول.
- * 6) QUIC: حجب UDP/443 لتطبيقات المستخدم فيعود كروم/يوتيوب إلى TCP المشمول بالدمج
- *    (مفعّل افتراضياً؛ SharedPreferences "wgauto_bond" المفتاح blockQuic).
- * 7) حارس استقرار: إعادة تركيب قاعدة التحويل إن اختفت، وإعادة تشغيل مراقب conntrack إن مات،
- *    وطلب شبكة الجوال حتى لا يسقطها أندرويد أثناء اتصال الواي فاي.
+ * 2) الوجهة الأصلية تُقرأ من nf_conntrack عبر عملية روت دائمة واحدة.
+ * 3) الجدولة بالسرعة الحقيقية: لكل شبكة سعة = max(قياس متعدد التدفقات، ذروة المعدّل الحي الملاحَظ)،
+ *    والدرجة = السعة × تفضيل ÷ (1 + اتصالات نشطة) × (1 − نصف الاستغلال الحالي).
+ * 4) ثبات الوجهة (affinity) 45 ثانية لنفس المضيف مع تدفّق للشبكات الأخرى عند التحميلات المتعددة.
+ * 5) فتح الاتصال بسباق (happy eyeballs) عبر كل الشبكات: الأفضل أولاً ثم البدائل بفاصل 250ms.
+ * 6) QUIC: حجب UDP/443 لتطبيقات المستخدم فيعود كروم/يوتيوب إلى TCP المشمول بالدمج.
+ * 7) حارس استقرار، وطلب شبكة كل شريحة (TelephonyNetworkSpecifier) حتى لا يسقطها أندرويد.
  * 8) أولوية النفق: عند ظهور أي VPN تُزال قاعدتا التحويل والحجب فقط وتعودان عند إيقافه.
  */
 class BondEngine(private val ctx: Context) {
@@ -97,9 +114,11 @@ class BondEngine(private val ctx: Context) {
         private const val CT_MARKER = "===WGAUTO_CT==="
         private const val PIN_TTL_MS = 45_000L
         private const val PIN_SPILL = 4            // بعد هذا العدد من الاتصالات لنفس المضيف يبدأ التدفّق
-        private const val CAP_REPROBE_MS = 15 * 60_000L
+        private const val CAP_REPROBE_MS = 20 * 60_000L      // شبكة الجوال: توفيراً للباقة
+        private const val WIFI_REPROBE_MS = 5 * 60_000L      // الواي فاي: أخف تكلفة فيُقاس أكثر
+        private const val FORCE_REPROBE_MS = 30 * 60_000L    // حتى مع الانشغال
 
-        /** مصادر الأنفاق النشطة (wg/ovpn/xray) — الدجم يستسلم لأي مصدر حيّ فوراً. */
+        /** مصادر الأنفاق النشطة (wg/ovpn/xray) — الدمج يستسلم لأي مصدر حيّ فوراً. */
         private val sources: MutableSet<String> =
             java.util.Collections.synchronizedSet(mutableSetOf<String>())
         /** CIDRs نفق WireGuard المقسّم المعلن عند الاتصال (فارغة = نفق كامل أو غير معروف). */
@@ -108,8 +127,7 @@ class BondEngine(private val ctx: Context) {
         @Volatile private var inst: BondEngine? = null
 
         /**
-         * تنسيق لحظي بين محرّكات الأنفاق والدمج — يُستدعى فوراً عند رفع/إنزال أي نفق
-         * بدل انتظار دورة الاستطلاع (كانت النافذة السوداء حتى 5 ثوانٍ عند كل بدء نفق).
+         * تنسيق لحظي بين محرّكات الأنفاق والدمج.
          * @param source معرّف المصدر: "wg" / "ovpn" / "xray"
          * @param split  للـ wg فقط: CIDRs النفق المقسّم (null/فارغة = نفق كامل)
          */
@@ -131,6 +149,28 @@ class BondEngine(private val ctx: Context) {
 
         /** نداء مختصر لمحرّك WireGuard. */
         fun notifyTunnel(up: Boolean, split: List<String>? = null) = notifyTunnel("wg", up, split)
+
+        /** تفعيل/تعطيل مشاركة شبكة معيّنة (واي فاي أو إحدى الشريحتين) في الدمج. */
+        fun setLinkEnabled(ctx: Context, label: String, on: Boolean) {
+            ctx.applicationContext.getSharedPreferences("wgauto_bond", Context.MODE_PRIVATE)
+                .edit().putBoolean("off_$label", !on).apply()
+            val i = inst ?: return
+            i.scope.launch {
+                try {
+                    i.refreshLinks()
+                    i.publishLinks()
+                } catch (e: Exception) {}
+            }
+        }
+
+        /** إعادة قياس السرعة الفعلية لكل الشبكات الآن (يستهلك بضعة ميغابايت من كل شبكة). */
+        fun remeasureNow() {
+            val i = inst ?: return
+            i.forceProbe = true
+            i.scope.launch {
+                try { i.measureLinks() } catch (e: Exception) {}
+            }
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -149,6 +189,7 @@ class BondEngine(private val ctx: Context) {
     private var acceptJob: Job? = null
     private var supervisorJob: Job? = null
     private var measureJob: Job? = null
+    private var rateJob: Job? = null
     @Volatile private var ctProc: Process? = null
     @Volatile private var ctFiltered = true
     @Volatile private var resolveFails = 0
@@ -164,11 +205,39 @@ class BondEngine(private val ctx: Context) {
     private val cf = CfRelay()
     /** يمنع تداخل جولتين في تطبيق سياسة النفق (الاستطلاع + التنسيق اللحظي). */
     private val policyLock = Mutex()
+    /** يمنع تداخل جولتي قياس (الحلقة الدورية + زر القياس اليدوي). */
+    private val measureLock = Mutex()
+    @Volatile private var forceProbe = false
 
     // ---------- الواجهات ومقاييسها ----------
-    private data class Link(val label: String, val net: Network, val iface: String)
+    private data class Link(
+        val label: String,
+        val net: Network,
+        val iface: String,
+        val title: String,
+        val roaming: Boolean
+    )
+
+    /** شريحة جوال لها طلب شبكة مستقل (TelephonyNetworkSpecifier). */
+    private class Sim(val subId: Int, val slot: Int, val name: String) {
+        @Volatile var net: Network? = null
+        @Volatile var cb: ConnectivityManager.NetworkCallback? = null
+    }
+    private val sims = ConcurrentHashMap<Int, Sim>()
+
+    /** كل الشبكات المكتشفة (بما فيها المعطّلة من المستخدم). */
+    @Volatile private var allLinks: List<Link> = emptyList()
+    /** الشبكات المشاركة فعلاً في الدمج. */
     @Volatile private var links: List<Link> = emptyList()
+    @Volatile private var wifiBias = 1.0
+
     private val activeBy = ConcurrentHashMap<String, AtomicInteger>()
+    private val connsBy = ConcurrentHashMap<String, AtomicLong>()
+    /** عدّاد حجم حي لكل شبكة (يُغذّي مقياس السرعة الحية). */
+    private val linkBytes = ConcurrentHashMap<String, AtomicLong>()
+    private val liveMbps = ConcurrentHashMap<String, Double>()
+    private val peakMbps = ConcurrentHashMap<String, Double>()
+    /** آخر قياس سعة مباشر (متعدد التدفقات). */
     private val capMbps = ConcurrentHashMap<String, Double>()
     private val rttMs = ConcurrentHashMap<String, Int>()
     private val penaltyUntil = ConcurrentHashMap<String, Long>()
@@ -211,6 +280,8 @@ class BondEngine(private val ctx: Context) {
                     fail("النواة لا تعرض جدول الاتصالات (nf_conntrack) — الدمج غير مدعوم على هذا الجهاز")
                     return@launch
                 }
+                // صلاحية قراءة الشرائح (تُمنح بالروت بلا نافذة) لاكتشاف الشريحة الثانية
+                grantPhoneState()
                 // 3) قواعد iptables (مع استثناءات نفق مقسّم إن كان نشطاً وقت التشغيل)
                 val uid = android.os.Process.myUid()
                 val policy0 = tunnelPolicy()
@@ -227,8 +298,9 @@ class BondEngine(private val ctx: Context) {
                 ss.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT), 512)
                 server = ss
                 startAcceptLoop(ss)
-                // 5) إبقاء شبكة الجوال حيّة + القياس والحارس
+                // 5) إبقاء شبكات الجوال (كل الشرائح) حيّة + القياس والحارس
                 requestCell()
+                syncSims()
                 refreshLinks()
                 startLoops()
                 syncRelayChannels()
@@ -258,7 +330,7 @@ class BondEngine(private val ctx: Context) {
                     return@launch
                 }
                 app.engine.log(
-                    "🔗 ▶ الدمج يعمل: جدولة ذكية لاتصالات TCP بين الواي فاي وبيانات الجوال" +
+                    "🔗 ▶ الدمج يعمل: جدولة بالسرعة الحقيقية لاتصالات TCP بين كل الشبكات المتاحة" +
                         (if (live && !policy0.isNullOrEmpty()) " • مع استثناءات نفق مقسّم" else "") +
                         (if (quicReady && prefs.getBoolean("blockQuic", true)) " • QUIC محجوب (يرجع التطبيق إلى TCP)" else "")
                 )
@@ -285,8 +357,7 @@ class BondEngine(private val ctx: Context) {
     }
 
     /**
-     * إعادة محاولة تلقائية تصاعدية (30 ثوانٍ ← 5 دقائق كحد أقصى) ما دام مفتاح الدمج مفعّلاً —
-     * بلا بقاء أبدي في وضع الخطأ (كانت الرسالة تظل حتى إعادة تشغيل يدوية).
+     * إعادة محاولة تلقائية تصاعدية (30 ثوانٍ ← 5 دقائق كحد أقصى) ما دام مفتاح الدمج مفعّلاً.
      */
     private fun scheduleRetry() {
         try {
@@ -311,6 +382,7 @@ class BondEngine(private val ctx: Context) {
     private fun teardownAll() {
         try { supervisorJob?.cancel() } catch (e: Exception) {}
         try { measureJob?.cancel() } catch (e: Exception) {}
+        try { rateJob?.cancel() } catch (e: Exception) {}
         try { acceptJob?.cancel() } catch (e: Exception) {}
         try { server?.close() } catch (e: Exception) {}
         server = null
@@ -324,9 +396,14 @@ class BondEngine(private val ctx: Context) {
         quicReady = false
         appliedSplit = null
         links = emptyList()
+        allLinks = emptyList()
         lastDump = ""
         pins.clear()
         activeBy.clear()
+        connsBy.clear()
+        linkBytes.clear()
+        liveMbps.clear()
+        peakMbps.clear()
         penaltyUntil.clear()
         failStreak.clear()
         probedNet.clear()
@@ -497,11 +574,10 @@ class BondEngine(private val ctx: Context) {
     }
 
     /**
-     * الوجهة الأصلية لاتصال مُحوَّل. صيغة سطر nf_conntrack:
+     * الوجهة الأصلية لاتصال مُحوَّل. صيغة سطر nf_conntrack:
      *   ... src=<الجهاز> dst=<الوجهة> sport=<منفذ العميل> dport=<منفذ الوجهة>
      *       src=127.0.0.1 dst=<الجهاز> sport=PORT dport=<منفذ العميل>
-     * منفذ المصدر وحده لا يكفي (يجوز تكراره لوجهتين مختلفتين)، لذا نطابق ثلاث مراتب:
-     * صارمة (الطرفان + IP المصدر) → IP المصدر → المنفذ فقط (السلوك السابق كاحتياط). أسطر TIME_WAIT تُتجاهل.
+     * نطابق ثلاث مراتب: صارمة → IP المصدر → المنفذ فقط. أسطر TIME_WAIT تُتجاهل.
      */
     private fun resolveOriginal(ip: String, port: Int): Pair<String, Int>? {
         val dump = ctLock.withLock { lastDump }
@@ -584,9 +660,9 @@ class BondEngine(private val ctx: Context) {
             val won = connectBest(host, port, orderFor(host))
             if (won == null) {
                 state.update {
-                    it.copy(droppedConns = it.droppedConns + 1, lastEvent = "✗ فشل الاتصال على الواجهتين")
+                    it.copy(droppedConns = it.droppedConns + 1, lastEvent = "✗ فشل الاتصال على كل الشبكات")
                 }
-                app.engine.log("🔗 ✗ فشل الاتصال عبر الواجهتين إلى $host:$port")
+                app.engine.log("🔗 ✗ فشل الاتصال عبر كل الشبكات إلى $host:$port")
                 return
             }
             val link = won.link
@@ -605,14 +681,9 @@ class BondEngine(private val ctx: Context) {
                 pinned = pin
             }
             activeBy.getOrPut(link.label) { AtomicInteger(0) }.incrementAndGet()
+            connsBy.getOrPut(link.label) { AtomicLong(0) }.incrementAndGet()
 
-            state.update {
-                it.copy(
-                    activeConns = it.activeConns + 1,
-                    connsWifi = if (link.label == "wifi") it.connsWifi + 1 else it.connsWifi,
-                    connsCell = if (link.label == "cell") it.connsCell + 1 else it.connsCell
-                )
-            }
+            state.update { it.copy(activeConns = it.activeConns + 1) }
             handedOff = true
             relay(client, won, pinned)
         } catch (e: Exception) {
@@ -627,12 +698,30 @@ class BondEngine(private val ctx: Context) {
     private fun penalized(label: String): Boolean =
         (penaltyUntil[label] ?: 0L) > System.currentTimeMillis()
 
-    /** الدرجة = السعة ÷ (1 + اتصالات نشطة) ÷ (1 + كمون/400) — مع ضوضاء ±8% لكسر التعادل. */
+    /** تفضيل المستخدم للواي فاي (الباقة الأكبر/الأرخص). باقي الشبكات = 1. */
+    private fun biasOf(label: String): Double =
+        if (label.startsWith("wifi")) wifiBias else 1.0
+
+    /**
+     * السعة الفعلية المقدّرة (Mbps): أعلى من القياس المباشر الأخير ومن ذروة المعدّل الحي الملاحَظ.
+     * الذروة الحية حدّ أدنى مضمون (لا يمكن أن تتجاوز الشبكة سعتها)، والقياس المباشر يملأ الفراغ وقت الخمول.
+     */
+    private fun capOf(label: String): Double {
+        val probe = capMbps[label] ?: 10.0
+        val pk = peakMbps[label] ?: 0.0
+        return if (pk > probe) pk else probe
+    }
+
+    /**
+     * الدرجة = السعة × التفضيل × (1 − نصف الاستغلال الحي) ÷ (1 + اتصالات نشطة) ÷ (1 + كمون/1000)
+     * مع ضوضاء ±8% لكسر التعادل. الكمون عامل ثانوي خفيف؛ السرعة هي الأساس.
+     */
     private fun score(l: Link): Double {
-        val cap = capMbps[l.label] ?: 10.0
+        val cap = capOf(l.label)
         val act = activeBy[l.label]?.get() ?: 0
         val rtt = (rttMs[l.label] ?: -1).let { if (it > 0) it else 300 }
-        var s = cap / (1.0 + act) / (1.0 + rtt / 400.0)
+        val util = ((liveMbps[l.label] ?: 0.0) / cap).coerceIn(0.0, 1.0)
+        var s = cap * biasOf(l.label) * (1.0 - 0.5 * util) / (1.0 + act) / (1.0 + rtt / 1000.0)
         if (penalized(l.label)) s *= 0.05
         return s * (0.92 + 0.16 * rnd.nextDouble())
     }
@@ -668,12 +757,11 @@ class BondEngine(private val ctx: Context) {
     }
 
     /**
-     * سباق اتصال: الأفضل درجة يبدأ فوراً، والتالي يبدأ بعد 250ms أو فور فشل السابق،
-     * وأول ناجح يفوز (ويُغلق الخاسر). أسوأ حالة انقطاع الشبكتين ≈ 2.5 ثانية (كانت 6).
+     * سباق اتصال عبر N شبكات: الأفضل درجة يبدأ فوراً، والتالي يبدأ بعد 250ms أو فور فشل السابق،
+     * وأول ناجح يفوز (ويُغلق الخاسر).
      *
      * داخل كل مسار: قناة مُشفَّرة إلى مُرحّل كلود فلاير أولاً (إن كانت مفعّلة) ثم اتصال
-     * مباشر كاحتياط — فشل القناة ⇐ لا مشكلة: يُجرب المباشر على نفس الشبكة فوراً.
-     * الوجهة تُمرَّر بالاسم إلى المُرحّل (الحلّ عند الحافة بلا DNS محلي).
+     * مباشر كاحتياط على نفس الشبكة.
      */
     private suspend fun connectBest(host: String, port: Int, order: List<Link>): Upstream? {
         if (order.isEmpty()) return null
@@ -773,8 +861,9 @@ class BondEngine(private val ctx: Context) {
         val remaining = AtomicInteger(2)
         val up1 = AtomicLong(0)   // عميل ← وجهة
         val down = AtomicLong(0)  // وجهة ← عميل
-        val t0 = System.currentTimeMillis()
         val link = up.link
+        // عدّاد الشبكة الحي: يُغذّي مقياس السرعة الحقيقية فيرى الاتصالات الجارية لا المنتهية فقط
+        val meter = linkBytes.getOrPut(link.label) { AtomicLong(0) }
 
         fun finish() {
             if (remaining.decrementAndGet() != 0) return
@@ -782,33 +871,27 @@ class BondEngine(private val ctx: Context) {
             try { up.close() } catch (e: Exception) {}
             pin?.active?.decrementAndGet()
             activeBy[link.label]?.decrementAndGet()
-            val bytes = up1.get() + down.get()
-            val dur = System.currentTimeMillis() - t0
-            if (dur > 1500 && bytes > 200_000) observed(link.label, bytes * 8.0 / dur / 1000.0)
-            state.update {
-                it.copy(
-                    activeConns = (it.activeConns - 1).coerceAtLeast(0),
-                    bytesWifi = if (link.label == "wifi") it.bytesWifi + bytes else it.bytesWifi,
-                    bytesCell = if (link.label == "cell") it.bytesCell + bytes else it.bytesCell
-                )
-            }
+            state.update { it.copy(activeConns = (it.activeConns - 1).coerceAtLeast(0)) }
         }
 
         thread(name = "bond-up", isDaemon = true) {
-            pump(client.getInputStream(), up.output, up.onWriteEof, up1)
+            pump(client.getInputStream(), up.output, up.onWriteEof, up1, meter)
             finish()
         }
         thread(name = "bond-down", isDaemon = true) {
             pump(
                 up.input, client.getOutputStream(),
                 { try { client.shutdownOutput() } catch (e: Exception) {} },
-                down
+                down, meter
             )
             finish()
         }
     }
 
-    private fun pump(input: InputStream, output: OutputStream, onEof: () -> Unit, counter: AtomicLong) {
+    private fun pump(
+        input: InputStream, output: OutputStream, onEof: () -> Unit,
+        counter: AtomicLong, meter: AtomicLong
+    ) {
         val buf = ByteArray(32768)
         try {
             while (true) {
@@ -816,6 +899,7 @@ class BondEngine(private val ctx: Context) {
                 if (n < 0) break
                 output.write(buf, 0, n)
                 counter.addAndGet(n.toLong())
+                meter.addAndGet(n.toLong())
             }
             try { output.flush() } catch (e: Exception) {}
             try { onEof() } catch (e: Exception) {}
@@ -826,13 +910,7 @@ class BondEngine(private val ctx: Context) {
         }
     }
 
-    /** معدّل فعلي ملاحَظ أعلى من السعة المقدّرة → رفع التقدير. */
-    private fun observed(label: String, mbps: Double) {
-        val cur = capMbps[label] ?: return
-        if (mbps > cur) capMbps[label] = 0.5 * cur + 0.5 * mbps
-    }
-
-    // ====================== الواجهات والقياس ======================
+    // ====================== الواجهات (واي فاي + كل شريحة) ======================
 
     private fun requestCell() {
         if (cellHeld) return
@@ -851,32 +929,173 @@ class BondEngine(private val ctx: Context) {
     }
 
     private fun releaseCell() {
+        for (s in sims.values) {
+            val c = s.cb ?: continue
+            try { cm.unregisterNetworkCallback(c) } catch (e: Exception) {}
+        }
+        sims.clear()
         val cb = cellCb ?: return
         try { cm.unregisterNetworkCallback(cb) } catch (e: Exception) {}
         cellCb = null
         cellHeld = false
     }
 
-    private fun refreshLinks() {
-        val out = ArrayList<Link>(2)
+    /** منح READ_PHONE_STATE بالروت (بلا نافذة) ليستطيع التطبيق معرفة الشريحتين النشطتين. */
+    private fun grantPhoneState() {
         try {
-            for (i in NetUtil.all(cm)) {
-                if (i.isVpn || i.iface.isBlank()) continue
-                val caps = cm.getNetworkCapabilities(i.network) ?: continue
-                val label = when {
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cell"
-                    else -> continue
-                }
-                if (out.none { it.label == label }) out += Link(label, i.network, i.iface)
+            if (ctx.checkSelfPermission(android.Manifest.permission.READ_PHONE_STATE)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                RootTools.su("pm grant ${ctx.packageName} android.permission.READ_PHONE_STATE")
             }
         } catch (e: Exception) {
         }
-        links = out
+    }
+
+    /**
+     * لكل شريحة نشطة طلب شبكة مستقل عبر TelephonyNetworkSpecifier؛ هكذا تحصل على كائن Network
+     * خاص بها (ولو لم تكن شريحة البيانات الافتراضية) فيمكن ربط الاتصالات بها عبر bindSocket.
+     * يتطلب الجهاز دعم بيانات الشريحتين معاً — وإلا لن يصل رد الشريحة الثانية فتُتجاهل بهدوء.
+     */
+    private fun syncSims() {
+        if (Build.VERSION.SDK_INT < 29) return
+        val subs: List<SubscriptionInfo> = try {
+            val sm = ctx.getSystemService(SubscriptionManager::class.java)
+            sm?.activeSubscriptionInfoList ?: emptyList()
+        } catch (e: Exception) {
+            emptyList()
+        }
+        val ids = subs.map { it.subscriptionId }.toSet()
+        for ((id, s) in sims.entries.toList()) {
+            if (id in ids) continue
+            val c = s.cb
+            if (c != null) {
+                try { cm.unregisterNetworkCallback(c) } catch (e: Exception) {}
+            }
+            sims.remove(id)
+        }
+        for (si in subs) {
+            val id = si.subscriptionId
+            if (sims.containsKey(id)) continue
+            val sim = Sim(id, si.simSlotIndex, (si.carrierName ?: "").toString())
+            try {
+                val req = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .setNetworkSpecifier(TelephonyNetworkSpecifier(id))
+                    .build()
+                val cb = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        sim.net = network
+                    }
+
+                    override fun onLost(network: Network) {
+                        if (sim.net == network) sim.net = null
+                    }
+                }
+                cm.requestNetwork(req, cb)
+                sim.cb = cb
+                sims[id] = sim
+                app.engine.log("🔗 📡 طلب شبكة SIM${sim.slot + 1} ${sim.name}")
+            } catch (e: Exception) {
+                app.engine.log("🔗 ⚠ تعذّر طلب شبكة SIM${sim.slot + 1}: ${e.message}")
+            }
+        }
+    }
+
+    private fun refreshLinks() {
+        val out = ArrayList<Link>(4)
+        try {
+            val seen = HashSet<Network>()
+            var wifiN = 0
+            var cellN = 0
+            for (i in NetUtil.all(cm)) {
+                if (i.isVpn || i.iface.isBlank()) continue
+                val caps = cm.getNetworkCapabilities(i.network) ?: continue
+                if (!seen.add(i.network)) continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    wifiN++
+                    out += Link(
+                        if (wifiN == 1) "wifi" else "wifi$wifiN",
+                        i.network, i.iface,
+                        if (wifiN == 1) "واي فاي" else "واي فاي $wifiN",
+                        false
+                    )
+                } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                    val sim = sims.values.firstOrNull { it.net == i.network }
+                    val roam = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)
+                    val label: String
+                    val title: String
+                    if (sim != null) {
+                        label = "sim${sim.slot + 1}"
+                        title = "SIM${sim.slot + 1}" + (if (sim.name.isNotBlank()) " ${sim.name}" else "")
+                    } else {
+                        cellN++
+                        label = if (cellN == 1) "cell" else "cell$cellN"
+                        title = if (cellN == 1) "بيانات الجوال" else "بيانات الجوال $cellN"
+                    }
+                    if (out.any { it.label == label }) continue
+                    out += Link(label, i.network, i.iface, title + (if (roam) " 🌍" else ""), roam)
+                }
+            }
+        } catch (e: Exception) {
+        }
+        out.sortBy { (if (it.label.startsWith("wifi")) "0" else "1") + it.label }
+        try {
+            wifiBias = prefs.getFloat("wifiBias", 1.0f).toDouble().coerceIn(0.25, 4.0)
+        } catch (e: Exception) {
+            wifiBias = 1.0
+        }
+        allLinks = out
+        links = out.filter { !prefs.getBoolean("off_${it.label}", false) }
+    }
+
+    private fun round1(x: Double): Double = Math.round(x * 10.0) / 10.0
+
+    /** يبني إحصاءات كل الشبكات (السرعة المقدّرة، الحمل الحي، الحصة…) ويدفعها إلى الواجهة. */
+    private fun publishLinks() {
+        val all = allLinks
+        val en = links
+        val weights = HashMap<String, Double>()
+        for (l in en) {
+            val down = (rttMs[l.label] ?: 0) < 0
+            weights[l.label] = if (down) 0.0 else capOf(l.label) * biasOf(l.label)
+        }
+        val tot = weights.values.sum()
+        val stats = all.map { l ->
+            val on = en.any { it.label == l.label }
+            LinkStat(
+                label = l.label,
+                title = l.title,
+                iface = l.iface,
+                wifi = l.label.startsWith("wifi"),
+                enabled = on,
+                roaming = l.roaming,
+                rttMs = rttMs[l.label] ?: -1,
+                capMbps = round1(capOf(l.label)),
+                liveMbps = round1(liveMbps[l.label] ?: 0.0),
+                sharePct = if (on && tot > 0.0) Math.round((weights[l.label] ?: 0.0) * 100.0 / tot).toInt() else 0,
+                active = activeBy[l.label]?.get() ?: 0,
+                conns = connsBy[l.label]?.get() ?: 0L,
+                bytes = linkBytes[l.label]?.get() ?: 0L
+            )
+        }
+        val wifiStats = stats.filter { it.wifi }
+        val cellStats = stats.filter { !it.wifi }
         state.update {
             it.copy(
-                wifiIface = out.firstOrNull { l -> l.label == "wifi" }?.iface ?: "",
-                cellIface = out.firstOrNull { l -> l.label == "cell" }?.iface ?: ""
+                links = stats,
+                wifiIface = wifiStats.firstOrNull()?.iface ?: "",
+                cellIface = cellStats.firstOrNull()?.iface ?: "",
+                wifiRttMs = wifiStats.firstOrNull { s -> s.enabled }?.rttMs ?: -1,
+                cellRttMs = cellStats.firstOrNull { s -> s.enabled }?.rttMs ?: -1,
+                wifiWeightPct = wifiStats.sumOf { s -> s.sharePct },
+                wifiMbps = wifiStats.sumOf { s -> if (s.enabled) s.capMbps else 0.0 },
+                cellMbps = cellStats.sumOf { s -> if (s.enabled) s.capMbps else 0.0 },
+                connsWifi = wifiStats.sumOf { s -> s.conns },
+                connsCell = cellStats.sumOf { s -> s.conns },
+                bytesWifi = wifiStats.sumOf { s -> s.bytes },
+                bytesCell = cellStats.sumOf { s -> s.bytes }
             )
         }
     }
@@ -900,82 +1119,96 @@ class BondEngine(private val ctx: Context) {
         return best
     }
 
-    /** قياس سعة تقريبي (تحميل ≈600KB). يُكرر عند تغيّر الشبكة أو كل 15 دقيقة فقط وقت الخمول (توفير الباقة). */
-    private fun probeMbps(net: Network): Double? {
-        var c: HttpURLConnection? = null
-        return try {
-            val url = URL("https://speed.cloudflare.com/__down?bytes=600000")
-            c = net.openConnection(url) as HttpURLConnection
-            c.connectTimeout = 3000
-            c.readTimeout = 3000
-            var total = 0L
-            var t0 = 0L
-            val deadline = System.nanoTime() + 4_000_000_000L
-            c.inputStream.use { ins ->
-                val buf = ByteArray(32768)
-                val first = ins.read(buf)
-                if (first < 0) return null
-                t0 = System.nanoTime()
-                while (System.nanoTime() < deadline) {
-                    val n = ins.read(buf)
-                    if (n < 0) break
-                    total += n
+    /**
+     * قياس سرعة حقيقي متعدد التدفقات: 3 تحميلات متوازية، يُهمَل أول 0.4 ثانية (بدء TCP البطيء)
+     * ثم يُحسب المعدّل المجمّع. تدفق واحد يظلم الشبكات عالية الكمون (كالتجوال)، وهذا لا يفعل.
+     * التكلفة القصوى: ~9MB على الواي فاي و~4.5MB على الجوال، ولا تتكرر إلا عند تغيّر الشبكة أو الخمول.
+     */
+    private fun probeMbps(net: Network, wifi: Boolean): Double? {
+        val perStream = if (wifi) 3_000_000 else 1_500_000
+        val t0 = System.nanoTime()
+        val warm = 400_000_000L
+        val deadline = t0 + 3_800_000_000L
+        val counted = AtomicLong(0)
+        val everything = AtomicLong(0)
+        val lastRead = AtomicLong(t0)
+        val ths = (0 until 3).map { idx ->
+            thread(name = "bond-speed-$idx", isDaemon = true) {
+                var c: HttpURLConnection? = null
+                try {
+                    val url = URL("https://speed.cloudflare.com/__down?bytes=$perStream")
+                    c = net.openConnection(url) as HttpURLConnection
+                    c.connectTimeout = 3000
+                    c.readTimeout = 3000
+                    c.inputStream.use { ins ->
+                        val buf = ByteArray(32768)
+                        while (true) {
+                            val n = ins.read(buf)
+                            if (n < 0) break
+                            val now = System.nanoTime()
+                            everything.addAndGet(n.toLong())
+                            if (now - t0 >= warm) counted.addAndGet(n.toLong())
+                            lastRead.updateAndGet { cur -> if (now > cur) now else cur }
+                            if (now >= deadline) break
+                        }
+                    }
+                } catch (e: Exception) {
+                } finally {
+                    try { c?.disconnect() } catch (e: Exception) {}
                 }
             }
-            val sec = (System.nanoTime() - t0) / 1e9
-            if (total > 40_000 && sec > 0) total * 8 / sec / 1e6 else null
-        } catch (e: Exception) {
-            null
-        } finally {
-            try { c?.disconnect() } catch (e: Exception) {}
         }
+        for (t in ths) {
+            try { t.join(6000) } catch (e: Exception) {}
+        }
+        val endNs = lastRead.get()
+        val winNs = endNs - (t0 + warm)
+        val cnt = counted.get()
+        if (cnt >= 80_000 && winNs >= 200_000_000L) {
+            return cnt * 8.0 / (winNs / 1e9) / 1e6
+        }
+        val all = everything.get()
+        val totNs = endNs - t0
+        if (all >= 100_000 && totNs > 0) {
+            return all * 8.0 / (totNs / 1e9) / 1e6
+        }
+        return null
     }
 
     private suspend fun measureLinks() {
-        refreshLinks()
-        val wifi = links.firstOrNull { it.label == "wifi" }
-        val cell = links.firstOrNull { it.label == "cell" }
-        val w = if (wifi != null) probe(wifi.net) else -1
-        val c = if (cell != null) probe(cell.net) else -1
-        if (wifi != null) rttMs["wifi"] = w else rttMs.remove("wifi")
-        if (cell != null) rttMs["cell"] = c else rttMs.remove("cell")
+        measureLock.withLock {
+            refreshLinks()
+            val cur = links
+            val curLabels = cur.map { it.label }.toSet()
+            for (k in rttMs.keys.toList()) {
+                if (k !in curLabels) rttMs.remove(k)
+            }
+            for (l in cur) rttMs[l.label] = probe(l.net)
 
-        for (l in links) {
-            val changed = probedNet[l.label] != l.net
-            val stale = System.currentTimeMillis() - (lastCapProbe[l.label] ?: 0L) > CAP_REPROBE_MS &&
-                state.value.activeConns == 0
-            if (changed || stale) {
-                val m = probeMbps(l.net)
-                probedNet[l.label] = l.net
-                lastCapProbe[l.label] = System.currentTimeMillis()
-                if (m != null) {
-                    capMbps[l.label] = m.coerceAtLeast(0.5)
-                    app.engine.log("🔗 سعة ${l.label}: ${"%.1f".format(java.util.Locale.US, m)} Mbps")
-                } else if (capMbps[l.label] == null) {
-                    capMbps[l.label] = 8.0
+            val nowMs = System.currentTimeMillis()
+            val force = forceProbe
+            forceProbe = false
+            for (l in cur) {
+                if ((rttMs[l.label] ?: -1) < 0) continue
+                val wifi = l.label.startsWith("wifi")
+                val changed = probedNet[l.label] != l.net || force
+                val age = nowMs - (lastCapProbe[l.label] ?: 0L)
+                val idle = state.value.activeConns == 0
+                val staleIdle = idle && age > (if (wifi) WIFI_REPROBE_MS else CAP_REPROBE_MS)
+                val staleForce = age > FORCE_REPROBE_MS
+                if (changed || staleIdle || staleForce) {
+                    val m = probeMbps(l.net, wifi)
+                    probedNet[l.label] = l.net
+                    lastCapProbe[l.label] = System.currentTimeMillis()
+                    if (m != null) {
+                        capMbps[l.label] = m.coerceAtLeast(0.5)
+                        app.engine.log("🔗 سرعة ${l.label}: ${"%.1f".format(java.util.Locale.US, m)} Mbps")
+                    } else if (capMbps[l.label] == null) {
+                        capMbps[l.label] = 8.0
+                    }
                 }
             }
-        }
-
-        val cw = if (wifi != null) (capMbps["wifi"] ?: 8.0) else 0.0
-        val cc = if (cell != null) (capMbps["cell"] ?: 8.0) else 0.0
-        val pct = when {
-            wifi == null && cell == null -> 0
-            wifi == null -> 0
-            cell == null -> 100
-            w < 0 && c < 0 -> 50
-            c < 0 -> 100
-            w < 0 -> 0
-            else -> (cw * 100 / (cw + cc)).toInt().coerceIn(15, 85)
-        }
-        state.update {
-            it.copy(
-                wifiRttMs = if (wifi == null) -1 else w,
-                cellRttMs = if (cell == null) -1 else c,
-                wifiWeightPct = pct,
-                wifiMbps = cw,
-                cellMbps = cc
-            )
+            publishLinks()
         }
     }
 
@@ -989,6 +1222,8 @@ class BondEngine(private val ctx: Context) {
                 tick++
                 try {
                     tickPolicy(tick)
+                    // إعادة اكتشاف الشرائح كل 30 ثانية (إدخال/إزالة شريحة) — فقط والدمج فعّال
+                    if (tick % 15 == 3 && hookApplied) syncSims()
                     // مراقب conntrack مات → أعد تشغيله
                     if (ctProc?.isAlive == false) {
                         app.engine.log("🔗 ↻ مراقب الاتصالات توقف — إعادة تشغيله")
@@ -1010,12 +1245,39 @@ class BondEngine(private val ctx: Context) {
                 delay(if (tunnelPolicy() == null) 20_000L else 60_000L)
             }
         }
+        // مقياس السرعة الحية: يقيس المعدّل الفعلي لكل شبكة كل ثانية من عدّادات التمرير
+        rateJob = scope.launch {
+            val last = HashMap<String, Long>()
+            var lastT = System.nanoTime()
+            var n = 0
+            while (isActive) {
+                delay(1000)
+                val now = System.nanoTime()
+                val dt = ((now - lastT) / 1e9).coerceAtLeast(0.2)
+                lastT = now
+                for ((label, ctr) in linkBytes) {
+                    val cur = ctr.get()
+                    val prev = last[label] ?: cur
+                    last[label] = cur
+                    val inst = (cur - prev) * 8.0 / dt / 1e6
+                    val r = 0.5 * (liveMbps[label] ?: 0.0) + 0.5 * inst
+                    liveMbps[label] = r
+                    val pk = peakMbps[label] ?: 0.0
+                    // الذروة ترتفع فوراً وتتلاشى ببطء (≈ نصف خلال دقيقتين ونصف) فلا تثبت قيمة قديمة
+                    peakMbps[label] = if (r >= pk) r else pk * 0.995
+                }
+                n++
+                if (n % 2 == 0) {
+                    try { publishLinks() } catch (e: Exception) {}
+                }
+            }
+        }
     }
 
     /**
      * تطبيق سياسة النفق الحالية (من الحلقة كل ثانيتين + فوراً عند أي تنسيق لحظي):
-     *  - نفق كامل → إزالة القواعد فوراً وإيقاف استبقاء شبكة الجوال.
-     *  - نفق مقسّم → استمرار الدمج مع استثناء CIDRs النفق من التحويل (يعملان معاً فعلاً).
+     *  - نفق كامل → إزالة القواعد فوراً وإيقاف استبقاء شبكات الجوال.
+     *  - نفق مقسّم → استمرار الدمج مع استثناء CIDRs النفق من التحويل.
      *  - لا نفق → استئناف تلقائي + حارس القواعد الدوري.
      */
     private suspend fun tickPolicy(tick: Int) = policyLock.withLock {
@@ -1062,7 +1324,10 @@ class BondEngine(private val ctx: Context) {
                         insertHook()
                     }
                 }
-                if (cellCb == null && tick % 15 == 0) requestCell()
+                if (cellCb == null && tick % 15 == 0) {
+                    requestCell()
+                    syncSims()
+                }
             }
             // ---- نفق مقسّم: الدمج يستمر أثناء النفق لبقية الوجهات ----
             else -> {
@@ -1074,7 +1339,10 @@ class BondEngine(private val ctx: Context) {
                     state.update { it.copy(splitCidrs = policy.size) }
                     app.engine.log("🔗 ▸ نفق مقسّم: ${policy.size} نطاق مستثنى — الدمج يستمر أثناء النفق")
                 }
-                if (hookApplied && cellCb == null) requestCell()
+                if (hookApplied && cellCb == null) {
+                    requestCell()
+                    syncSims()
+                }
                 if (hookApplied && state.value.mode != "running") {
                     state.update {
                         it.copy(

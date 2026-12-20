@@ -1,5 +1,6 @@
 package com.star.wgauto
 
+import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -35,7 +36,7 @@ import kotlinx.coroutines.withContext
 
 /**
  * تبويب الدمج الذكي (SmartBond): مفتاح واحد للخدمة المستقلة التي توزع اتصالات
- * TCP بين الواي فاي وبيانات الجوال، مع حالة حية وشرح صادق لما يفعله الدمج فعلاً.
+ * TCP بين الواي فاي وكل شرائح الجوال حسب السرعة الحقيقية المقاسة، مع حالة حية لكل شبكة.
  */
 @Composable
 fun BondTab(app: WgApp) {
@@ -43,9 +44,12 @@ fun BondTab(app: WgApp) {
     val st by BondEngine.state.collectAsState()
     val enabled = st.mode != "off"
     val scope = rememberCoroutineScope()
+    val bondPrefs = remember { ctx.getSharedPreferences("wgauto_bond", Context.MODE_PRIVATE) }
     // null = جارٍ الفحص، true = الصلاحية ممنوحة، false = مرفوضة/غير متاحة
     var rootState by remember { mutableStateOf<Boolean?>(null) }
     var rootBusy by remember { mutableStateOf(false) }
+    // تفضيل الواي فاي (معامل ضرب على سرعته المقدّرة في الجدولة)
+    var wifiBias by remember { mutableStateOf(bondPrefs.getFloat("wifiBias", 1f)) }
     // إعدادات الدمج المُشفَّر عبر مُرحّل كلود فلاير (محفوظة فوراً عند الكتابة)
     var cfOn by remember { mutableStateOf(app.store.prefGet("cfRelay") == "1") }
     var cfUrl by remember { mutableStateOf(app.store.prefGet("cfRelayUrl") ?: "") }
@@ -65,8 +69,8 @@ fun BondTab(app: WgApp) {
     ) {
         Text("🔗 الدمج الذكي (SmartBond)", style = MaterialTheme.typography.titleLarge)
         Text(
-            "توزيع اتصالات تطبيقاتك بين الواي فاي وبيانات الجوال اتصالاً اتصالاً حسب قياس السرعة، " +
-                "مع تجاوز فوري إلى الشبكة الأخرى عند الفشل. يعمل بالروت بلا سيرفر خارجي، " +
+            "توزيع اتصالات تطبيقاتك بين الواي فاي وكل شرائح الجوال اتصالاً اتصالاً حسب السرعة الحقيقية المقاسة، " +
+                "مع تجاوز فوري إلى شبكة أخرى عند الفشل. يعمل بالروت بلا سيرفر خارجي، " +
                 "ويتوقف مؤقتاً تلقائياً عند تشغيل أي نفق VPN ثم يستأنف بعد إيقافه — بلا تعطيل أية ميزة.",
             style = MaterialTheme.typography.bodyMedium
         )
@@ -149,7 +153,7 @@ fun BondTab(app: WgApp) {
 
         // بطاقة الحالة الحية
         ElevatedCard(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 when (st.mode) {
                     "off" -> Text("⚪ الخدمة متوقفة")
                     "starting" -> Text("⏳ جارٍ التشغيل…")
@@ -157,26 +161,40 @@ fun BondTab(app: WgApp) {
                     "paused" -> Text("⏸ متوقف مؤقتاً: نفق VPN نشط — استئناف تلقائي بعد إيقافه")
                     "error" -> Text("🔴 خطأ: ${st.errorMsg}")
                 }
-                if (st.wifiIface.isNotEmpty()) {
-                    Text(
-                        "📶 واي فاي (${st.wifiIface}): " +
-                            if (st.wifiRttMs >= 0) "${st.wifiRttMs}ms • الوزن ${st.wifiWeightPct}%"
-                            else "غير متاحة الآن"
-                    )
+
+                // كل شبكة مكتشفة: واي فاي + كل شريحة جوال، مع مفتاح مشاركة لكل منها
+                for (l in st.links) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("${if (l.wifi) "📶" else "📡"} ${l.title} (${l.iface})")
+                            Text(
+                                if (!l.enabled) "معطّلة من الدمج"
+                                else (if (l.rttMs >= 0) "${l.rttMs}ms" else "غير متاحة الآن") +
+                                    " • سرعة مقدّرة ${fmtMbps(l.capMbps)} • الآن ${fmtMbps(l.liveMbps)} • حصة ${l.sharePct}%",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Text(
+                                "اتصالات نشطة ${l.active} • خرج ${l.conns} اتصال • ${fmtBytes(l.bytes)}",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Switch(
+                            checked = l.enabled,
+                            onCheckedChange = { on -> BondEngine.setLinkEnabled(ctx, l.label, on) }
+                        )
+                    }
                 }
-                if (st.cellIface.isNotEmpty()) {
-                    Text(
-                        "📡 بيانات الجوال (${st.cellIface}): " +
-                            if (st.cellRttMs >= 0) "${st.cellRttMs}ms • الوزن ${100 - st.wifiWeightPct}%"
-                            else "غير متاحة الآن"
-                    )
+                if (st.links.isEmpty() && st.mode != "off") {
+                    Text("لم تُكتشف شبكات بعد…", style = MaterialTheme.typography.bodySmall)
                 }
                 if (st.mode == "running" || st.mode == "paused") {
                     Text("🔄 اتصالات نشطة الآن: ${st.activeConns}")
-                    Text("📶 خرجت عبر الواي فاي: ${st.connsWifi} اتصال • ${fmtBytes(st.bytesWifi)}")
-                    Text("📡 خرجت عبر البيانات: ${st.connsCell} اتصال • ${fmtBytes(st.bytesCell)}")
                     if (st.droppedConns > 0) {
-                        Text("✗ اتصالات فشلت على الواجهتين معاً: ${st.droppedConns}")
+                        Text("✗ اتصالات فشلت على كل الشبكات: ${st.droppedConns}")
                     }
                 }
                 if (st.lastEvent.isNotEmpty()) {
@@ -185,16 +203,58 @@ fun BondTab(app: WgApp) {
             }
         }
 
-        // شريط الوزن الحي
-        if (st.mode == "running" || st.mode == "paused") {
+        // شريط الحصص الحي
+        if ((st.mode == "running" || st.mode == "paused") && st.links.any { it.enabled }) {
             LinearProgressIndicator(
                 progress = { st.wifiWeightPct / 100f },
                 modifier = Modifier.fillMaxWidth()
             )
             Text(
-                "توزيع الاتصالات الجديدة: واي فاي ${st.wifiWeightPct}% / بيانات ${100 - st.wifiWeightPct}%",
+                "توزيع الاتصالات الجديدة بحسب السرعة: " +
+                    st.links.filter { it.enabled }
+                        .joinToString(" / ") { "${it.title.removeSuffix(" 🌍")} ${it.sharePct}%" },
                 style = MaterialTheme.typography.bodySmall
             )
+        }
+
+        // السرعة الفعلية + تفضيل الواي فاي
+        ElevatedCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("⚖️ تفضيل الواي فاي", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "يُضرب في سرعة الواي فاي المقدّرة عند التوزيع: 1× = بحسب السرعة فقط، 2× = ضعف الأفضلية " +
+                        "(لتوفير باقة الجوال/التجوال). الشبكة البطيئة فعلاً لا تُعطى أكثر مما تتحمل.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for ((txt, v) in listOf("1×" to 1f, "1.5×" to 1.5f, "2×" to 2f, "3×" to 3f)) {
+                        OutlinedButton(
+                            onClick = {
+                                wifiBias = v
+                                bondPrefs.edit().putFloat("wifiBias", v).apply()
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (wifiBias == v) "✓ $txt" else txt)
+                        }
+                    }
+                }
+                OutlinedButton(
+                    enabled = st.mode == "running",
+                    onClick = {
+                        BondEngine.remeasureNow()
+                        Toast.makeText(ctx, "جارٍ قياس السرعة الفعلية لكل شبكة…", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("🔄 قياس السرعة الفعلية الآن")
+                }
+                Text(
+                    "القياس يستهلك نحو 4.5MB من كل شبكة جوال و9MB من الواي فاي. يتكرر تلقائياً عند تغيّر الشبكة " +
+                        "أو عند الخمول، وبين ذلك تُقاس السرعة مجاناً من حركة تطبيقاتك الفعلية.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
         }
 
         // الدمج المُشفَّر عبر مُرحّل كلود فلاير (بلا VPS وبلا اشتراك)
@@ -250,7 +310,7 @@ fun BondTab(app: WgApp) {
                 }
                 Text(
                     "كيف يعمل: كل اتصال جديد يُفضَّل عبر قناة TLS مُشفَّرة إلى حافة كلود فلاير (خروج IP الحافة)، " +
-                        "وقناة لكل شبكة ⇐ تجميع عبر الواي فاي والبيانات معاً. عند فشل القناة يُجرّب الاتصال المباشر " +
+                        "وقناة لكل شبكة ⇐ تجميع عبر كل الشبكات معاً. عند فشل القناة يُجرّب الاتصال المباشر " +
                         "تلقائياً على نفس الشبكة فلا ينقطع شيء. أثناء نفق كامل تُوقَف القنوات تلقائياً (لا تجاوز للنفق)، " +
                         "وفي وضع النفق المقسّم يعمل الدمج فعلاً مع النفق.",
                     style = MaterialTheme.typography.bodySmall
@@ -262,17 +322,21 @@ fun BondTab(app: WgApp) {
         ElevatedCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("ما يفعله الدمج فعلاً:", style = MaterialTheme.typography.titleMedium)
-                Text("• يوزّع كل اتصال TCP جديد بين الشبكتين حسب قياس الكمون كل 20 ثانية (الأسرع وزن أعلى، بسقوف 15–85%).", style = MaterialTheme.typography.bodySmall)
+                Text("• يوزّع كل اتصال TCP جديد بين كل الشبكات (واي فاي + الشريحتين) بنسبة سرعتها الحقيقية: قياس متعدد التدفقات + ذروة الحركة الفعلية المرصودة.", style = MaterialTheme.typography.bodySmall)
+                Text("• الشريحة الثانية تعمل فقط إن كان جهازك يسمح ببيانات الشريحتين معاً؛ وإلا لن تظهر في القائمة.", style = MaterialTheme.typography.bodySmall)
                 Text("• عند فشل الاتصال عبر شبكة يجرب الأخرى تلقائياً — تجاوز فوري للانقطاع.", style = MaterialTheme.typography.bodySmall)
                 Text("• يجمّع السرعة عبر الاتصالات المتزامنة (تصفح/تحميلات متعددة). سرعة اتصال واحد تبقى بسرعة شبكته — تجميع الحزمة الواحدة يتطلب MPTCP على الطرفين.", style = MaterialTheme.typography.bodySmall)
                 Text("• TCP/IPv4 فقط يُوزَّع؛ UDP وIPv6 يتبعان الشبكة الافتراضية كما هي.", style = MaterialTheme.typography.bodySmall)
                 Text("• النفق أولاً: نفق كامل (0.0.0.0/0) ⇐ يتوقف الدمج مؤقتاً ويستأنف تلقائياً؛ نفق مقسّم (AllowedIPs جزئي) ⇐ يستمر الدمج لبقية الوجهات أثناء عمل النفق.", style = MaterialTheme.typography.bodySmall)
                 Text("• اتصالات النظام وDNS والعناوين المحلية (الراوتر وغيره) تُستثنى حفاظاً على الاستقرار.", style = MaterialTheme.typography.bodySmall)
-                Text("• يستهلك بيانات الجوال بحسب وزنه — راقب الباقة إن كان وزن البيانات مرتفعاً.", style = MaterialTheme.typography.bodySmall)
+                Text("• شبكة عليها 🌍 تجوال: عطّلها بمفتاحها إن أردت حماية رصيدك، أو ارفع تفضيل الواي فاي.", style = MaterialTheme.typography.bodySmall)
             }
         }
     }
 }
+
+private fun fmtMbps(m: Double): String =
+    if (m >= 10) "%.0f Mbps".format(m) else "%.1f Mbps".format(m)
 
 private fun fmtBytes(b: Long): String = when {
     b >= 1L shl 30 -> "%.1fGB".format(b / 1073741824.0)
