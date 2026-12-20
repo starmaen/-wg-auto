@@ -979,10 +979,17 @@ class BondEngine(private val ctx: Context) {
             if (sims.containsKey(id)) continue
             val sim = Sim(id, si.simSlotIndex, (si.carrierName ?: "").toString())
             try {
+                val spec = if (Build.VERSION.SDK_INT >= 31) {
+                    TelephonyNetworkSpecifier.Builder().setSubscriptionId(id).build()
+                } else {
+                    val ctor = TelephonyNetworkSpecifier::class.java.getDeclaredConstructor(Int::class.javaPrimitiveType)
+                    ctor.isAccessible = true
+                    ctor.newInstance(id) as TelephonyNetworkSpecifier
+                }
                 val req = NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .setNetworkSpecifier(TelephonyNetworkSpecifier(id))
+                    .setNetworkSpecifier(spec)
                     .build()
                 val cb = object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
