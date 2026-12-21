@@ -15,8 +15,8 @@ android {
         applicationId = "com.star.wgauto"
         minSdk = 26
         targetSdk = 34
-        versionCode = 65
-        versionName = "1.64-lion"
+        versionCode = 66
+        versionName = "1.65-lion"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
