@@ -49,37 +49,84 @@ object WifiAuto {
 
     private val safeArg = Regex("^[A-Za-z0-9_@%+=:,./-]+$")
     private val securedRe = Regex("WPA|WEP|SAE|OWE|EAP|PSK|WAPI", RegexOption.IGNORE_CASE)
-    private val bssidLine =
-        Regex("""^\s*[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}\s+\d+\s+(-?\d+)\s+([\d.]+)\s+(.*)$""")
+    // BSSID  Frequency  RSSI[(chain info)]  Age(sec)  SSID  Flags
+    private val bssidLine = Regex(
+        """^\s*[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}\s+\d+\s+(-?\d+)(?:\([^)]*\))?\s+(\S+)\s+(.*)$"""
+    )
+    // الأعلام في آخر السطر مثل [WPA2-PSK-CCMP][ESS]
+    private val flagsTail = Regex("""\s+((?:\[[^\]]*\]\s*)+)$""")
     private val ssidRe = Regex("""SSID:\s*(?:"([^"]*)"|([^,\n]*))""")
     private val wifiStateRe = Regex("""Wifi is ([A-Za-z]+)""", RegexOption.IGNORE_CASE)
 
     /** تهريب وسيط للـ shell بين علامات اقتباس مفردة. */
     fun q(s: String): String =
-        if (safeArg.matches(s)) s else "'" + s.replace("'", "'\\''") + "'"
+        if (safeArg.matches(s) && !s.startsWith("-")) s else "'" + s.replace("'", "'\\''") + "'"
 
     fun isSecured(flags: String): Boolean = securedRe.containsMatchIn(flags)
 
-    /** يقرأ مخرجات `cmd wifi list-scan-results`. */
+    /**
+     * يقرأ مخرجات `cmd wifi list-scan-results` (وأي جدول بنفس الشكل من dumpsys wifi).
+     * يتحمّل: RSSI مع معلومات السلسلة مثل -55(0:-57)، والعمر >1000.0 أو ___?___،
+     * والـ SSID بين علامتي اقتباس، والسطر بلا أعلام.
+     */
     fun parseCmdWifi(out: String): List<WifiAp> {
         val res = ArrayList<WifiAp>()
         for (line in out.lines()) {
             val m = bssidLine.find(line) ?: continue
             val rssi = m.groupValues[1].toIntOrNull() ?: continue
-            val age = m.groupValues[2].toDoubleOrNull() ?: 0.0
-            val rest = m.groupValues[3]
-            val fi = rest.lastIndexOf("  [")
-            val ssid: String
+            val ageRaw = m.groupValues[2]
+            val age = ageRaw.toDoubleOrNull() ?: if (ageRaw.contains('?')) -1.0 else 9999.0
+            var rest = m.groupValues[3].trim()
             var flags = ""
-            if (fi >= 0) {
-                ssid = rest.substring(0, fi).trim()
-                flags = rest.substring(fi).trim()
-            } else {
-                ssid = rest.trim()
+            val fm = flagsTail.find(rest)
+            if (fm != null) {
+                flags = fm.groupValues[1].trim()
+                rest = rest.substring(0, fm.range.first).trim()
             }
-            if (ssid.isEmpty()) continue
+            var ssid = rest
+            if (ssid.length >= 2 && ssid.startsWith("\"") && ssid.endsWith("\"")) {
+                ssid = ssid.substring(1, ssid.length - 1)
+            }
+            if (ssid.isEmpty() || ssid.length > 64) continue
             res += WifiAp(ssid, rssi, isSecured(flags), flags, age)
         }
+        return res
+    }
+
+    /** يقرأ مخرجات `iw dev <iface> scan`. */
+    fun parseIw(out: String): List<WifiAp> {
+        val res = ArrayList<WifiAp>()
+        var ssid = ""
+        var rssi: Int? = null
+        var secured = false
+        var hasBlock = false
+        fun flush() {
+            if (hasBlock && ssid.isNotBlank() && rssi != null) {
+                res += WifiAp(ssid, rssi!!, secured)
+            }
+            ssid = ""
+            rssi = null
+            secured = false
+            hasBlock = false
+        }
+        for (raw in out.lines()) {
+            val line = raw.trim()
+            if (raw.startsWith("BSS ")) {
+                flush()
+                hasBlock = true
+                continue
+            }
+            if (!hasBlock) continue
+            when {
+                line.startsWith("SSID:") -> ssid = line.removePrefix("SSID:").trim().trim('"')
+                line.startsWith("signal:") ->
+                    rssi = Regex("-?\\d+").find(line.removePrefix("signal:"))?.value?.toIntOrNull()
+                line.startsWith("capability:") ->
+                    if (line.contains("Privacy", true)) secured = true
+                line.startsWith("RSN:") || line.startsWith("WPA:") -> secured = true
+            }
+        }
+        flush()
         return res
     }
 
@@ -99,15 +146,27 @@ object WifiAuto {
         return res
     }
 
+    /** هل النص يبدو كخطأ من خدمة الواي فاي وليس نتيجة؟ */
+    private fun isErr(out: String): Boolean {
+        val t = out.lowercase()
+        return t.contains("securityexception") || t.contains("permission denial") ||
+            t.contains("not granted") || t.contains("inaccessible") ||
+            t.contains("unknown command") || t.contains("not found") ||
+            t.contains("usage:") || t.contains("exception")
+    }
+
     /**
-     * ينفّذ أمر cmd wifi بهوية مستخدم shell (uid 2000) مثل adb، لأن مستخدم root
-     * لا يملك صلاحيات الواي فاي فتذهب الأوامر هكذا. إن فشل نعود لأمر root مباشرة.
+     * ينفّذ أمر cmd wifi. نجرّب أولاً مستخدم shell (uid 2000) مثل adb بأمر
+     * `su 2000 sh -c`، ثم root مباشرة (uid 0 يملك كل الصلاحيات في أندرويد).
      */
     private fun cmdWifi(cmd: String, timeout: Long = 12): Pair<Int, String> {
-        val (c1, o1) = RootTools.su("su 2000 -c ${q(cmd)}", timeout)
-        if (c1 == 0) return c1 to o1
+        val (c1, o1) = RootTools.su("su 2000 sh -c ${q(cmd)}", timeout)
+        if (c1 == 0 && !isErr(o1)) return c1 to o1
         val (c2, o2) = RootTools.su(cmd, timeout)
-        return if (c2 == 0 || o2.isNotBlank()) c2 to o2 else c1 to o1
+        if (c2 == 0 && !isErr(o2)) return c2 to o2
+        val (c3, o3) = RootTools.su("su 2000 -c ${q(cmd)}", timeout)
+        if (c3 == 0 && !isErr(o3)) return c3 to o3
+        return if (c1 == 0 && o1.isNotBlank()) c1 to o1 else c2 to o2
     }
 
     /** يشغّل الواي فاي إن كان مطفأً. */
@@ -146,27 +205,42 @@ object WifiAuto {
     }
 
     /**
-     * فحص الشبكات المتوفرة الآن فقط — يُنفَّذ من خيط خلفي.
-     * يطلب فحصاً جديداً وينتظر نتائجه الحديثة (العمر ≤ 15 ثانية)، ويتجاهل نتائج الكاش القديمة.
-     * إن لم تصل نتائج حديثة يعيد قائمة فارغة بدل عرض شبكات قديمة غير متوفرة.
+     * فحص الشبكات المتوفرة الآن — يُنفَّذ من خيط خلفي.
+     * يطلب فحصاً جديداً وينتظر نتائجه الحديثة (العمر ≤ 15 ثانية).
+     * إن لم تصل نتائج حديثة يعيد أحدث النتائج المقروءة من أي مصدر.
      */
     fun scan(): List<WifiAp> {
         triggerScan()
-        var fallback: List<WifiAp> = emptyList()
+        var cached: List<WifiAp> = emptyList()
         val end = System.currentTimeMillis() + 9000
         while (System.currentTimeMillis() < end) {
             Thread.sleep(900)
             val raw = cmdWifi("cmd wifi list-scan-results", 12).second
             val parsed = clean(parseCmdWifi(raw))
-            val fresh = parsed.filter { it.ageSec <= 15.0 }
-            if (fresh.isNotEmpty()) return fresh
-            val usable = parsed.filter { it.ageSec <= 90.0 }
-            if (usable.isNotEmpty()) fallback = usable
+            if (parsed.isNotEmpty()) {
+                val fresh = parsed.filter { it.ageSec in 0.0..15.0 }
+                if (fresh.isNotEmpty()) return fresh
+                cached = parsed
+            }
         }
-        if (fallback.isNotEmpty()) return fallback
+        // dumpsys wifi يحتوي جدول «Latest scan results» بالشكل نفسه
+        val dump = RootTools.su(
+            "dumpsys wifi 2>/dev/null | grep -E '([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}[[:space:]]+[0-9]+[[:space:]]+-?[0-9]+'",
+            25
+        ).second
+        val fromDump = clean(parseCmdWifi(dump))
+        if (fromDump.isNotEmpty()) return fromDump
+        if (cached.isNotEmpty()) return cached
+        // iw scan مباشرة عبر النواة
+        val iw = clean(parseIw(RootTools.su(
+            "for i in wlan0 wlan1 wlan2; do iw dev \$i scan 2>/dev/null && break; done", 25
+        ).second))
+        if (iw.isNotEmpty()) return iw
         // أجهزة قديمة بلا cmd wifi
-        val raw = RootTools.su("wpa_cli -i wlan0 scan_results 2>/dev/null", 12).second
-        return clean(parseWpaCli(raw))
+        val wpa = RootTools.su(
+            "for i in wlan0 wlan1 wlan2; do wpa_cli -i \$i scan_results 2>/dev/null && break; done", 15
+        ).second
+        return clean(parseWpaCli(wpa))
     }
 
     /** يدمج الشبكات المكررة (عدة نقاط وصول) بإبقاء الأقوى إشارة. */
@@ -180,14 +254,21 @@ object WifiAuto {
     fun connect(ssid: String, password: String, open: Boolean): Pair<Boolean, String> {
         if (ssid.isBlank()) return false to "اسم الشبكة فارغ"
         if (!open && password.isEmpty()) return false to "كلمة السر فارغة"
+        if (!open && password.length < 8) return false to "كلمة سر WPA يجب أن تكون 8 خانات على الأقل"
         enableWifi()
-        val client = if (open) "cmd wifi connect-network ${q(ssid)} open"
-        else "cmd wifi connect-network ${q(ssid)} wpa2 ${q(password)}"
-        val (code, out) = cmdWifi(client, 20)
-        if (code == 0 && waitFor(ssid, 12)) return true to "تم الاتصال بـ $ssid"
+        // connect-network يضيف الشبكة إلى الجهاز ثم يتصل بها. نجرّب WPA2 ثم WPA3
+        val kinds = if (open) listOf("open", "owe") else listOf("wpa2", "wpa3")
+        var out = ""
+        for (kind in kinds) {
+            val client = "cmd wifi connect-network ${q(ssid)} $kind" +
+                if (open) "" else " ${q(password)}"
+            val (_, o) = cmdWifi(client, 25)
+            out = o
+            if (!isErr(o) && waitFor(ssid, 12)) return true to "تم الاتصال بـ $ssid"
+        }
         // احتياطي للأجهزة القديمة التي لا تدعم cmd wifi
         if (connectWpaCli(ssid, password, open) && waitFor(ssid, 10)) return true to "تم الاتصال بـ $ssid"
-        val detail = out.trim().lines().lastOrNull { it.isNotBlank() && !it.contains("__WGA") }?.take(90).orEmpty()
+        val detail = out.trim().lines().lastOrNull { it.isNotBlank() && !it.contains("__WGA") && !it.startsWith("\\t") }?.take(90).orEmpty()
         return false to ("تعذّر الاتصال بـ $ssid" + if (detail.isNotEmpty()) " — $detail" else "")
     }
 
