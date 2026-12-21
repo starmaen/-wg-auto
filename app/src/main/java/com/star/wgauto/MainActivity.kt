@@ -126,7 +126,9 @@ class Actions(
     val activateConfig: (String) -> Unit,
     val startOvpn: (OvpnServer) -> Unit,
     val startExtraOvpn: (ExtraServer) -> Unit,
-    val startExtraXray: (ExtraServer) -> Unit
+    val startExtraXray: (ExtraServer) -> Unit,
+    /** اختيار يدوي لسيرفر Xray: ينفَّذ هو بالذات بلا تبديل تلقائي لسيرفر آخر إن فشل. */
+    val startExtraXrayFixed: (ExtraServer) -> Unit
 )
 
 class MainActivity : androidx.fragment.app.FragmentActivity() {
@@ -146,16 +148,20 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     private val xrayWatchdog = object : Runnable {
         override fun run() {
             if (xrayWanted && !XrayEngine.state.value.running) {
-                toast("تعذّر الاتصال بالسيرفر — تبديل تلقائي")
+                toast(if (xrayOrder.size > 1) "تعذّر الاتصال بالسيرفر — تبديل تلقائي" else "تعذّر الاتصال بالسيرفر المختار")
                 nextXray()
             }
         }
     }
 
-    private fun beginXray(s: ExtraServer) {
+    /**
+     * fallback=true (الاختيار التلقائي فقط): يجرّب سيرفرات بديلة إن فشل الأول.
+     * fallback=false (اختيار المستخدم اليدوي): السيرفر المختار وحده — لا استبدال خلف ظهره.
+     */
+    private fun beginXray(s: ExtraServer, fallback: Boolean = true) {
         com.starsyria.lionproxi.stopVpn(this)
         val same = setOf("vmess", "vless", "trojan", "ss")
-        xrayOrder = listOf(s.id) + app.store.extra.value
+        xrayOrder = if (!fallback) listOf(s.id) else listOf(s.id) + app.store.extra.value
             .filter { it.connectable && it.protocol in same && it.id != s.id }
             .sortedWith(
                 compareBy(
@@ -209,7 +215,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             if (!xrayWanted) return@launch
             if (ms < 0) {
                 app.store.updateExtra { l -> l.map { if (it.id == id) it.copy(note = "✗ نفق") else it } }
-                toast("السيرفر لا يمرر بيانات — تبديل تلقائي")
+                toast(if (xrayOrder.size > 1) "السيرفر لا يمرر بيانات — تبديل تلقائي" else "السيرفر المختار لا يمرر بيانات")
                 nextXray()
             } else {
                 app.store.updateExtra { l -> l.map { if (it.id == id) it.copy(note = "✓ نفق") else it } }
@@ -234,7 +240,10 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         if (xrayTries > 5 || nxt == null) {
             xrayWanted = false
             XrayEngine.stop(this)
-            toast("لا سيرفر يعمل الآن — حدّث القائمة ثم أعد المحاولة")
+            toast(
+                if (xrayOrder.size <= 1) "السيرفر الذي اخترته لا يعمل الآن — لم يُستبدل بغيره. اختر سيرفراً آخر أو استخدم الاختيار التلقائي"
+                else "لا سيرفر يعمل الآن — حدّث القائمة ثم أعد المحاولة"
+            )
             return
         }
         toast("تجربة سيرفر آخر (${xrayTries}/5)…")
@@ -385,7 +394,8 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 }
             },
             // نفق Xray: يوقف أي نفق آخر أولاً (نفق واحد فقط)
-            startExtraXray = { s -> withVpnPermission { beginXray(s) } }
+            startExtraXray = { s -> withVpnPermission { beginXray(s) } },
+            startExtraXrayFixed = { s -> withVpnPermission { beginXray(s, fallback = false) } }
         )
         syncService()
         // خدمة الواي فاي التلقائي: تأكد أنها تعمل إن كانت مفعّلة
@@ -780,20 +790,24 @@ fun ExtraServersTab(app: WgApp, a: Actions) {
         }
     }
 
-    fun connect(s: ExtraServer) {
+    /** auto=true فقط من مسارات الاختيار التلقائي؛ الضغط اليدوي على «اتصال» ينفَّذ كما هو بلا بدائل. */
+    fun connect(s: ExtraServer, auto: Boolean = false) {
         when (s.protocol) {
             "wg" -> {
                 XrayEngine.stop(ctx)
-                val cfg = WgConfig(name = "Extra • " + s.title, text = s.raw)
-                app.store.updateConfigs { it + cfg }
-                a.activateConfig(cfg.id)
+                // نفس الكونفيج لا يُضاف مرة ثانية عند كل ضغطة — نفعّل الموجود مباشرة
+                val existing = app.store.configs.value.firstOrNull { it.text == s.raw }
+                val id = existing?.id ?: WgConfig(name = "Extra • " + s.title, text = s.raw).also { cfg ->
+                    app.store.updateConfigs { it + cfg }
+                }.id
+                a.activateConfig(id)
                 toast("يُتصل عبر WireGuard: ${s.title}")
             }
             "ovpn" -> {
                 XrayEngine.stop(ctx)
                 a.startExtraOvpn(s)
             }
-            else -> a.startExtraXray(s)
+            else -> if (auto) a.startExtraXray(s) else a.startExtraXrayFixed(s)
         }
     }
 
@@ -829,7 +843,7 @@ fun ExtraServersTab(app: WgApp, a: Actions) {
                     toast("كل السيرفرات غير متاحة الآن — حدّث الاشتراك أو أضف غيره")
                 } else {
                     toast("الأفضل: ${best.first.title} (${best.second.first}ms • فقد ${best.second.third}%) — جارٍ الاتصال")
-                    connect(best.first)
+                    connect(best.first, auto = true)
                 }
             }
         }
@@ -847,7 +861,7 @@ fun ExtraServersTab(app: WgApp, a: Actions) {
             .sortedWith(rank).firstOrNull() ?: return
         app.store.prefPut("extraAutoPickAt", System.currentTimeMillis().toString())
         toast("اتصال تلقائي بأفضل سيرفر: ${best.title} (${best.lat}ms)")
-        connect(best)
+        connect(best, auto = true)
     }
 
     /** فحص جماعي سريع: يبقي المتاح فقط في الأعلى ويعرف المستخدم ما يعمل فعلاً. */
@@ -935,7 +949,7 @@ fun ExtraServersTab(app: WgApp, a: Actions) {
                     toast("لا سيرفر نجح في فحص النفق — جرّب تحديث الاشتراكات")
                 } else {
                     toast("أفضل نفق: ${b.title} • ${bestMs}ms — جارٍ الاتصال")
-                    if (autoPickOn) connect(b)
+                    if (autoPickOn) connect(b, auto = true)
                 }
             }
         }

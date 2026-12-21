@@ -17,6 +17,10 @@ object RootTools {
     /**
      * جلسة روت واحدة دائمة: كل تشغيل لـ su يُظهر إشعار «تم منح الروت»، لذلك نفتح
      * su مرة واحدة ونمرر له الأوامر عبر stdin بدل عملية جديدة لكل أمر.
+     *
+     * انتهاء مهلة أمر بطيء لا يقتل الجلسة (قتلها كان يجعل أول أمر بعدها يفتح su جديداً
+     * فيظهر الإشعار من جديد): نتخلّى عن انتظار ذلك الأمر فقط، ونستنزف مخرجاته قبل
+     * الأمر التالي. لا تُغلق الجلسة إلا إن ماتت فعلاً أو علقت أكثر من دقيقتين.
      */
     private class Shell {
         private val process = ProcessBuilder("su").redirectErrorStream(true).start()
@@ -24,6 +28,15 @@ object RootTools {
         private val lines = LinkedBlockingQueue<String>()
         private val eof = String(charArrayOf('E', 'O', 'F'))
         private var seq = 0
+
+        @Volatile
+        private var dead = false
+
+        /** علامة أمر انتهت مهلته وما زال يعمل داخل الجلسة. */
+        private var abandonedMark: String? = null
+        private var abandonedAt = 0L
+
+        val alive: Boolean get() = !dead && process.isAlive
 
         init {
             val reader = Thread {
@@ -37,16 +50,43 @@ object RootTools {
             reader.start()
         }
 
-        /** null = انتهت المهلة أو ماتت الجلسة (يجب إغلاقها). */
+        /** كم مضى (مللي ثانية) على أمر متخلّى عنه ما زال عالقاً؛ 0 إن لا يوجد. */
+        fun stuckMs(): Long =
+            if (abandonedMark == null) 0L else (System.nanoTime() - abandonedAt) / 1_000_000L
+
+        private fun drain(mark: String, endNanos: Long): Boolean {
+            while (true) {
+                val line = lines.poll(endNanos - System.nanoTime(), TimeUnit.NANOSECONDS) ?: return false
+                if (line === eof) { dead = true; return false }
+                if (line.contains(mark)) return true
+            }
+        }
+
+        /** null = انتهت المهلة (الجلسة قد تبقى حيّة) أو ماتت الجلسة. */
         fun run(cmd: String, timeoutSec: Long): Pair<Int, String>? {
+            abandonedMark?.let { old ->
+                // أمر سابق ما زال يعمل: ننتظر انتهاءه ضمن مهلة هذا الأمر، وإلا يفشل هذا الأمر فقط
+                if (!drain(old, System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSec))) return null
+                abandonedMark = null
+            }
             val mark = "__WGA_${++seq}__"
-            input.write("( $cmd\n) </dev/null 2>&1; echo \"$mark $?\"\n")
-            input.flush()
+            try {
+                input.write("( $cmd\n) </dev/null 2>&1; echo \"$mark $?\"\n")
+                input.flush()
+            } catch (e: Exception) {
+                dead = true
+                return null
+            }
             val out = StringBuilder()
             val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSec)
             while (true) {
-                val line = lines.poll(end - System.nanoTime(), TimeUnit.NANOSECONDS) ?: return null
-                if (line === eof) return null
+                val line = lines.poll(end - System.nanoTime(), TimeUnit.NANOSECONDS)
+                if (line == null) {
+                    abandonedMark = mark
+                    abandonedAt = System.nanoTime()
+                    return null
+                }
+                if (line === eof) { dead = true; return null }
                 val i = line.indexOf(mark)
                 if (i >= 0) {
                     out.append(line, 0, i)
@@ -62,7 +102,11 @@ object RootTools {
         }
     }
 
+    @Volatile
     private var shell: Shell? = null
+
+    /** هل الجلسة الدائمة حيّة الآن؟ (لا تستدعي su) */
+    fun shellAlive(): Boolean = shell?.alive == true
 
     /**
      * تنفيذ أمر بصلاحية الجذر عبر الجلسة الدائمة.
@@ -71,11 +115,18 @@ object RootTools {
     @Synchronized
     fun su(cmd: String, timeoutSec: Long = 20): Pair<Int, String> {
         return try {
-            val sh = shell ?: Shell().also { s ->
-                shell = s
-                if (s.run("true", 60)?.first != 0) throw IllegalStateException("no root")
+            val sh = shell?.takeIf { it.alive } ?: run {
+                closeShell()
+                Shell().also { s ->
+                    shell = s
+                    if (s.run("true", 60)?.first != 0) throw IllegalStateException("no root")
+                }
             }
-            sh.run(cmd, timeoutSec) ?: run { closeShell(); -1 to "" }
+            sh.run(cmd, timeoutSec) ?: run {
+                // مهلة أمر بطيء: الجلسة تبقى. نغلقها فقط إن ماتت أو علقت أمداً طويلاً.
+                if (!sh.alive || sh.stuckMs() > 120_000) closeShell()
+                -1 to ""
+            }
         } catch (e: Exception) {
             closeShell()
             -1 to ""
@@ -100,6 +151,9 @@ object RootTools {
 
     /** هل الجهاز مروّت والصلاحية ممنوحة؟ (من خيط خلفي فقط). */
     fun isRooted(): Boolean {
+        // الجلسة الدائمة حيّة وسبق إثبات الروت فيها: لا حاجة لأي نداء su جديد
+        // (الفحص الدوري كل دقيقتين كان يمرّ هنا ويُظهر إشعار «تم منح الروت» كلما أُعيد فتح su).
+        if (lastGranted == true && shellAlive()) return true
         val (code, out) = su("id -u")
         val ok = code == 0 && out.trim() == "0"
         lastGranted = ok
