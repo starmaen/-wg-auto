@@ -15,6 +15,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -54,7 +55,8 @@ data class LinkStat(
     val sharePct: Int,          // حصتها من التوزيع بحسب السرعة
     val active: Int,            // اتصالات نشطة عليها الآن
     val conns: Long,            // إجمالي الاتصالات التي خرجت منها
-    val bytes: Long             // إجمالي الحجم الذي مرّ عبرها
+    val bytes: Long,            // إجمالي الحجم الذي مرّ عبرها
+    val down: Boolean = false   // متوقفة فعلياً (انقطعت) — الاتصالات تحوّلت لغيرها
 )
 
 /** حالة خدمة الدمج كما تظهر في تبويب الدمج والإشعار. */
@@ -114,6 +116,12 @@ class BondEngine(private val ctx: Context) {
         private const val QCHAIN = "wgauto_bondq"  // سلسلة filter لحجب QUIC
         private const val CT_MARKER = "===WGAUTO_CT==="
         private const val PIN_TTL_MS = 45_000L
+        private const val STALL_MS = 3_500L          // صمت اتصالات الشبكة قبل الشك بها
+        private const val PROBE_TIMEOUT_MS = 1_500
+        private const val HEALTHY_RECHECK_MS = 6_000L
+        private const val RECOVER_EVERY_MS = 1_500L
+        private const val DOWN_BASE_MS = 20_000L     // بعدها تُجرَّب الشبكة من جديد ولو لم ينجح الفحص
+        private const val DOWN_MAX_MS = 180_000L
         private const val PIN_SPILL = 4            // بعد هذا العدد من الاتصالات لنفس المضيف يبدأ التدفّق
         private const val CAP_REPROBE_MS = 20 * 60_000L      // شبكة الجوال: توفيراً للباقة
         private const val WIFI_REPROBE_MS = 5 * 60_000L      // الواي فاي: أخف تكلفة فيُقاس أكثر
@@ -247,6 +255,32 @@ class BondEngine(private val ctx: Context) {
     private val failStreak = ConcurrentHashMap<String, AtomicInteger>()
     private val probedNet = ConcurrentHashMap<String, Network>()
     private val lastCapProbe = ConcurrentHashMap<String, Long>()
+
+    // ---------- التحويل الفوري عند سقوط شبكة (failover) ----------
+    /** شبكة اعتُبرت ميتة: لا اتصالات جديدة عليها، وكل اتصالاتها الجارية أُغلقت لتعيد التطبيقات المحاولة على غيرها. */
+    private class Down(val since: Long, val net: Network, val expiresAt: Long)
+    private val linkDown = ConcurrentHashMap<String, Down>()
+    private val downStreak = ConcurrentHashMap<String, Int>()
+    private val probing = java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val nextProbeAt = ConcurrentHashMap<String, Long>()
+    private val nextRecoverAt = ConcurrentHashMap<String, Long>()
+    private var watchJob: Job? = null
+    private var physCb: ConnectivityManager.NetworkCallback? = null
+
+    /** اتصال حيّ داخل الموزّع — نسجّله لنعرف أيّها صامت ونقطعه فور موت شبكته. */
+    private class Flow(
+        val link: Link, val client: Socket, val up: Upstream,
+        val host: String, val port: Int
+    ) {
+        val startNs = System.nanoTime()
+        @Volatile var lastRx = startNs
+        fun kill() {
+            try { client.setSoLinger(true, 0) } catch (e: Exception) {}   // RST: التطبيق يعيد المحاولة فوراً
+            try { client.close() } catch (e: Exception) {}
+            try { up.close() } catch (e: Exception) {}
+        }
+    }
+    private val flows: MutableSet<Flow> = java.util.Collections.newSetFromMap(ConcurrentHashMap<Flow, Boolean>())
 
     // ---------- ثبات الوجهة ----------
     private class Pin(val label: String, expiresAt: Long) {
@@ -387,6 +421,9 @@ class BondEngine(private val ctx: Context) {
         try { supervisorJob?.cancel() } catch (e: Exception) {}
         try { measureJob?.cancel() } catch (e: Exception) {}
         try { rateJob?.cancel() } catch (e: Exception) {}
+        try { watchJob?.cancel() } catch (e: Exception) {}
+        physCb?.let { try { cm.unregisterNetworkCallback(it) } catch (e: Exception) {} }
+        physCb = null
         try { acceptJob?.cancel() } catch (e: Exception) {}
         try { server?.close() } catch (e: Exception) {}
         server = null
@@ -412,6 +449,13 @@ class BondEngine(private val ctx: Context) {
         failStreak.clear()
         probedNet.clear()
         lastCapProbe.clear()
+        for (f in flows.toList()) f.kill()
+        flows.clear()
+        linkDown.clear()
+        downStreak.clear()
+        probing.clear()
+        nextProbeAt.clear()
+        nextRecoverAt.clear()
     }
 
     // ====================== قواعد الروت ======================
@@ -697,7 +741,7 @@ class BondEngine(private val ctx: Context) {
 
             state.update { it.copy(activeConns = it.activeConns + 1) }
             handedOff = true
-            relay(client, won, pinned)
+            relay(client, won, pinned, host, port)
         } catch (e: Exception) {
             // إلغاء أو خطأ: أغلق ما فُتح
         } finally {
@@ -738,8 +782,12 @@ class BondEngine(private val ctx: Context) {
         return s * (0.92 + 0.16 * rnd.nextDouble())
     }
 
+    private fun isDown(label: String): Boolean = linkDown.containsKey(label)
+
     private fun rankedLinks(): List<Link> {
-        val l = links
+        val all = links
+        // الشبكات الميتة تُستبعد كلياً؛ لو ماتت كلها نجرّب الكل (قد تكون إنذاراً كاذباً)
+        val l = all.filter { !isDown(it.label) }.ifEmpty { all }
         if (l.size <= 1) return l
         return l.sortedByDescending { score(it) }
     }
@@ -757,6 +805,7 @@ class BondEngine(private val ctx: Context) {
 
     private fun noteOk(label: String) {
         failStreak[label]?.set(0)
+        downStreak.remove(label)
     }
 
     private fun noteFail(label: String) {
@@ -765,6 +814,7 @@ class BondEngine(private val ctx: Context) {
             c.set(0)
             penaltyUntil[label] = System.currentTimeMillis() + 15_000L
             app.engine.log("🔗 ⚠ تعثّر متكرر على $label — خفض أولويتها 15 ثانية")
+            checkLinkAsync(label, emptyList())
         }
     }
 
@@ -869,16 +919,19 @@ class BondEngine(private val ctx: Context) {
             (prefs.getString("cfRelayToken", "") ?: "").isNotEmpty()
 
     /** تمرير ثنائي الاتجاه بخيطين فقط — آخر خيط ينهي ويغلق ويعدّ. */
-    private fun relay(client: Socket, up: Upstream, pin: Pin?) {
+    private fun relay(client: Socket, up: Upstream, pin: Pin?, host: String, port: Int) {
         val remaining = AtomicInteger(2)
         val up1 = AtomicLong(0)   // عميل ← وجهة
         val down = AtomicLong(0)  // وجهة ← عميل
         val link = up.link
         // عدّاد الشبكة الحي: يُغذّي مقياس السرعة الحقيقية فيرى الاتصالات الجارية لا المنتهية فقط
         val meter = linkBytes.getOrPut(link.label) { AtomicLong(0) }
+        val flow = Flow(link, client, up, host, port)
+        flows.add(flow)
 
         fun finish() {
             if (remaining.decrementAndGet() != 0) return
+            flows.remove(flow)
             client.closeQuietly()
             try { up.close() } catch (e: Exception) {}
             pin?.active?.decrementAndGet()
@@ -887,14 +940,14 @@ class BondEngine(private val ctx: Context) {
         }
 
         thread(name = "bond-up", isDaemon = true) {
-            pump(client.getInputStream(), up.output, up.onWriteEof, up1, meter)
+            pump(client.getInputStream(), up.output, up.onWriteEof, up1, meter, null)
             finish()
         }
         thread(name = "bond-down", isDaemon = true) {
             pump(
                 up.input, client.getOutputStream(),
                 { try { client.shutdownOutput() } catch (e: Exception) {} },
-                down, meter
+                down, meter, flow
             )
             finish()
         }
@@ -902,7 +955,7 @@ class BondEngine(private val ctx: Context) {
 
     private fun pump(
         input: InputStream, output: OutputStream, onEof: () -> Unit,
-        counter: AtomicLong, meter: AtomicLong
+        counter: AtomicLong, meter: AtomicLong, rxFlow: Flow?
     ) {
         val buf = ByteArray(32768)
         try {
@@ -912,6 +965,7 @@ class BondEngine(private val ctx: Context) {
                 output.write(buf, 0, n)
                 counter.addAndGet(n.toLong())
                 meter.addAndGet(n.toLong())
+                if (rxFlow != null) rxFlow.lastRx = System.nanoTime()
             }
             try { output.flush() } catch (e: Exception) {}
             try { onEof() } catch (e: Exception) {}
@@ -1010,6 +1064,7 @@ class BondEngine(private val ctx: Context) {
 
                     override fun onLost(network: Network) {
                         if (sim.net == network) sim.net = null
+                        killFlowsOnNet(network, "فُقدت شبكة SIM")
                     }
                 }
                 cm.requestNetwork(req, cb)
@@ -1067,6 +1122,11 @@ class BondEngine(private val ctx: Context) {
         }
         allLinks = out
         links = out.filter { !prefs.getBoolean("off_${it.label}", false) }
+        // شبكة اختفت أو عادت بكائن Network جديد = فرصة جديدة (لا نحمّلها حكم الشبكة القديمة)
+        for ((k, d) in linkDown.entries.toList()) {
+            val cur = out.firstOrNull { it.label == k }
+            if (cur == null || cur.net != d.net) linkDown.remove(k)
+        }
     }
 
     private fun round1(x: Double): Double = Math.round(x * 10.0) / 10.0
@@ -1077,7 +1137,7 @@ class BondEngine(private val ctx: Context) {
         val en = links
         val weights = HashMap<String, Double>()
         for (l in en) {
-            val down = (rttMs[l.label] ?: 0) < 0
+            val down = (rttMs[l.label] ?: 0) < 0 || isDown(l.label)
             weights[l.label] = if (down) 0.0 else capOf(l.label) * biasOf(l.label)
         }
         val tot = weights.values.sum()
@@ -1096,7 +1156,8 @@ class BondEngine(private val ctx: Context) {
                 sharePct = if (on && tot > 0.0) Math.round((weights[l.label] ?: 0.0) * 100.0 / tot).toInt() else 0,
                 active = activeBy[l.label]?.get() ?: 0,
                 conns = connsBy[l.label]?.get() ?: 0L,
-                bytes = linkBytes[l.label]?.get() ?: 0L
+                bytes = linkBytes[l.label]?.get() ?: 0L,
+                down = isDown(l.label)
             )
         }
         val wifiStats = stats.filter { it.wifi }
@@ -1233,9 +1294,168 @@ class BondEngine(private val ctx: Context) {
         }
     }
 
+    // ====================== التحويل الفوري عند سقوط شبكة ======================
+
+
+    /** إغلاق كل الاتصالات الجارية على شبكة بعينها — التطبيق يستقبل RST ويعيد المحاولة عبر شبكة حيّة. */
+    private fun killFlowsOnNet(net: Network, why: String) {
+        var n = 0
+        for (f in flows.toList()) if (f.link.net == net) { f.kill(); n++ }
+        if (n > 0) app.engine.log("🔗 ✂ $why — أُغلق $n اتصال ليعيد التطبيق المحاولة على شبكة عاملة")
+    }
+
+    private fun markDown(l: Link, why: String) {
+        val now = System.currentTimeMillis()
+        val streak = (downStreak[l.label] ?: 0) + 1
+        val ttl = (DOWN_BASE_MS shl (streak - 1).coerceAtMost(4)).coerceAtMost(DOWN_MAX_MS)
+        if (linkDown.putIfAbsent(l.label, Down(now, l.net, now + ttl)) != null) return
+        downStreak[l.label] = streak
+        var n = 0
+        for (f in flows.toList()) if (f.link.label == l.label) { f.kill(); n++ }
+        app.engine.log("🔗 ⛔ ${l.title} توقفت ($why) — الاتصالات الجديدة تذهب لبقية الشبكات" +
+            (if (n > 0) " • أُغلق $n اتصال معلّق فيعيد التطبيق المحاولة فوراً" else ""))
+        state.update { it.copy(lastEvent = "⛔ ${l.title} توقفت — التحويل لبقية الشبكات") }
+        // نبلغ أندرويد أن الشبكة سيئة ليسرّع تحويل الشبكة الافتراضية (DNS وتطبيقات النظام)
+        reportBad(l.net)
+        publishLinks()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun reportBad(net: Network) {
+        try { cm.reportNetworkConnectivity(net, false) } catch (e: Exception) {}
+    }
+
+    private fun markUp(l: Link, why: String) {
+        if (linkDown.remove(l.label) == null) return
+        downStreak.remove(l.label)
+        penaltyUntil.remove(l.label)
+        failStreak[l.label]?.set(0)
+        app.engine.log("🔗 ✅ ${l.title} عادت ($why)")
+        publishLinks()
+    }
+
+    /** هل تمر بيانات فعلاً عبر هذه الشبكة؟ اتصال TCP متوازٍ إلى وجهات الاتصالات الصامتة + 1.1.1.1 + 8.8.8.8. */
+    private suspend fun linkAlive(net: Network, extra: List<Pair<String, Int>>): Boolean {
+        val targets = (extra + listOf("1.1.1.1" to 443, "8.8.8.8" to 443)).distinct().take(5)
+        val ok = CompletableDeferred<Boolean>()
+        val left = AtomicInteger(targets.size)
+        for ((h, p) in targets) {
+            scope.launch(Dispatchers.IO) {
+                val s = Socket()
+                var good = false
+                try {
+                    net.bindSocket(s)
+                    s.connect(InetSocketAddress(h, p), PROBE_TIMEOUT_MS)
+                    good = true
+                } catch (e: Exception) {
+                } finally {
+                    s.closeQuietly()
+                }
+                if (good) ok.complete(true) else if (left.decrementAndGet() == 0) ok.complete(false)
+            }
+        }
+        return ok.await()
+    }
+
+    /** فحص مؤكَّد (محاولتان) ثم الحكم: ميتة → markDown، سليمة → تأجيل الفحص التالي. */
+    private fun checkLinkAsync(label: String, extra: List<Pair<String, Int>>) {
+        val l = links.firstOrNull { it.label == label } ?: return
+        if (isDown(label) || !probing.add("c$label")) return
+        scope.launch {
+            try {
+                var alive = linkAlive(l.net, extra)
+                if (!alive) {
+                    delay(400)
+                    alive = linkAlive(l.net, extra)
+                }
+                if (alive) nextProbeAt[label] = System.currentTimeMillis() + HEALTHY_RECHECK_MS
+                else markDown(l, "لا تمرّر بيانات")
+            } catch (e: Exception) {
+            } finally {
+                probing.remove("c$label")
+            }
+        }
+    }
+
+    /** أحداث أندرويد الفورية: سقوط الشبكة (واي فاي انقطع/ابتعد) أو ظهور شبكة جديدة. */
+    private fun registerPhysicalCallback() {
+        if (physCb != null) return
+        try {
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onLost(network: Network) {
+                    scope.launch {
+                        killFlowsOnNet(network, "سقطت شبكة")
+                        refreshLinks()
+                        publishLinks()
+                    }
+                }
+
+                override fun onAvailable(network: Network) {
+                    scope.launch { refreshLinks(); publishLinks() }
+                }
+            }
+            cm.registerNetworkCallback(
+                NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build(),
+                cb
+            )
+            physCb = cb
+        } catch (e: Exception) {
+            app.engine.log("🔗 ⚠ تعذّر تسجيل مراقب سقوط الشبكات: ${e.message}")
+        }
+    }
+
+    /**
+     * حارس كل ثانية:
+     *  - شبكة لها اتصالات حيّة ولم يصل منها بايت ≥ 3.5 ثانية → فحص مؤكَّد؛ فإن ماتت أُغلقت اتصالاتها.
+     *  - شبكة ميتة → فحص استرجاع كل 1.5 ثانية، وتُجرَّب من جديد بعد مهلة متصاعدة ولو لم ينجح الفحص.
+     */
+    private suspend fun watchLoop() {
+        while (currentCoroutineContext().isActive) {
+            delay(1000)
+            try {
+                if (externalVpnActive()) continue    // لا فحوص خارج نفق VPN خارجي
+                val nowMs = System.currentTimeMillis()
+                val nowNs = System.nanoTime()
+                for (l in links) {
+                    val label = l.label
+                    val d = linkDown[label]
+                    if (d != null) {
+                        if (nowMs >= d.expiresAt) { markUp(l, "إعادة تجربة"); continue }
+                        if (nowMs >= (nextRecoverAt[label] ?: 0L) && probing.add("r$label")) {
+                            nextRecoverAt[label] = nowMs + RECOVER_EVERY_MS
+                            scope.launch {
+                                try {
+                                    if (linkAlive(l.net, emptyList())) markUp(l, "عادت تمرّر بيانات")
+                                } catch (e: Exception) {
+                                } finally {
+                                    probing.remove("r$label")
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    val mine = flows.filter { it.link.label == label }
+                    if (mine.isEmpty()) continue
+                    val lastAct = mine.maxOf { maxOf(it.lastRx, it.startNs) }
+                    val silentMs = (nowNs - lastAct) / 1_000_000
+                    if (silentMs >= STALL_MS && nowMs >= (nextProbeAt[label] ?: 0L)) {
+                        val dests = mine.sortedBy { it.lastRx }.map { it.host to it.port }.distinct().take(2)
+                        checkLinkAsync(label, dests)
+                    }
+                }
+            } catch (e: Exception) {
+            }
+        }
+    }
+
     // ====================== الحلقات الدورية ======================
 
     private fun startLoops() {
+        registerPhysicalCallback()
+        watchJob = scope.launch { watchLoop() }
         supervisorJob = scope.launch {
             var tick = 0
             while (isActive) {
