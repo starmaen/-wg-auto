@@ -175,6 +175,7 @@ fun BondTab(app: WgApp) {
                             Text("${if (l.wifi) "📶" else "📡"} ${l.title} (${l.iface})")
                             Text(
                                 if (!l.enabled) "معطّلة من الدمج"
+                                else if (l.down) "⛔ متوقفة — الاتصالات محوّلة لبقية الشبكات (تُفحص تلقائياً)"
                                 else (if (l.rttMs >= 0) "${l.rttMs}ms" else "غير متاحة الآن") +
                                     " • سرعة مقدّرة ${fmtMbps(l.capMbps)} • الآن ${fmtMbps(l.liveMbps)} • حصة ${l.sharePct}%",
                                 style = MaterialTheme.typography.bodySmall
