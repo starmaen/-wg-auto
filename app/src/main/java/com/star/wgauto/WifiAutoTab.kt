@@ -90,7 +90,7 @@ fun WifiAutoTab(app: WgApp) {
             }
             WifiAuto.state.value = WifiAuto.state.value.copy(
                 networks = res.first, connectedSsid = res.second, scanning = false,
-                lastEvent = if (res.first.isEmpty()) "لا توجد شبكات ظاهرة — جرّب مرة أخرى"
+                lastEvent = if (res.first.isEmpty()) "لا توجد شبكات ظاهرة — تأكد أن الواي فاي والموقع مفعّلان ثم جرّب مرة أخرى"
                 else "عُثر على ${res.first.size} شبكة"
             )
         }
@@ -400,6 +400,10 @@ fun WifiAutoTab(app: WgApp) {
                     } else {
                         Text("شبكة مفتوحة بدون كلمة سر. يُتصل بها تلقائياً فقط إذا فعّلت المفتاح أدناه.")
                     }
+                    Text(
+                        "«حفظ واتصال» يضيف الشبكة إلى جهازك ويتصل بها الآن.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Switch(checked = auto, onCheckedChange = { auto = it })
                         Spacer(Modifier.width(8.dp))
@@ -408,15 +412,27 @@ fun WifiAutoTab(app: WgApp) {
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    if (editSecure && pass.isEmpty()) {
-                        toast("أدخل كلمة السر أولاً")
-                    } else {
-                        saveEntry(SavedWifi(edit, pass, !editSecure, auto))
-                        editSsid = null
-                        toast("حُفظت $edit" + if (auto) " — ستتصل تلقائياً" else "")
-                    }
-                }) { Text("حفظ") }
+                Row {
+                    TextButton(onClick = {
+                        if (editSecure && pass.isEmpty()) {
+                            toast("أدخل كلمة السر أولاً")
+                        } else {
+                            saveEntry(SavedWifi(edit, pass, !editSecure, auto))
+                            editSsid = null
+                            toast("حُفظت $edit" + if (auto) " — ستتصل تلقائياً" else "")
+                        }
+                    }) { Text("حفظ") }
+                    TextButton(onClick = {
+                        if (editSecure && pass.isEmpty()) {
+                            toast("أدخل كلمة السر أولاً")
+                        } else {
+                            val e = SavedWifi(edit, pass, !editSecure, auto)
+                            saveEntry(e)
+                            editSsid = null
+                            doConnect(e)
+                        }
+                    }) { Text("حفظ واتصال") }
+                }
             },
             dismissButton = {
                 Row {
