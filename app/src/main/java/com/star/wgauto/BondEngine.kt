@@ -192,6 +192,8 @@ class BondEngine(private val ctx: Context) {
     private var measureJob: Job? = null
     private var rateJob: Job? = null
     @Volatile private var ctProc: Process? = null
+    /** أقرب وقت مسموح فيه بإعادة تشغيل مراقب conntrack (كل تشغيل = عملية su جديدة = إشعار روت). */
+    @Volatile private var ctNextRespawn = 0L
     @Volatile private var ctFiltered = true
     @Volatile private var resolveFails = 0
     private var cellCb: ConnectivityManager.NetworkCallback? = null
@@ -1244,7 +1246,9 @@ class BondEngine(private val ctx: Context) {
                     // إعادة اكتشاف الشرائح كل 30 ثانية (إدخال/إزالة شريحة) — فقط والدمج فعّال
                     if (tick % 15 == 3 && hookApplied) syncSims()
                     // مراقب conntrack مات → أعد تشغيله
-                    if (ctProc?.isAlive == false) {
+                    if (ctProc?.isAlive == false && System.currentTimeMillis() >= ctNextRespawn) {
+                        // مهلة 60 ثانية بين المحاولات: لو ظلّ يموت فور تشغيله لا يغرق الشاشة بإشعارات الروت
+                        ctNextRespawn = System.currentTimeMillis() + 60_000
                         app.engine.log("🔗 ↻ مراقب الاتصالات توقف — إعادة تشغيله")
                         spawnCt(ctFiltered)
                     }

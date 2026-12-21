@@ -94,11 +94,10 @@ object Advanced {
 
     // ------------------------------------------------------------------ shell
 
+    // جلسة الروت الدائمة المشتركة مع بقية التطبيق: لا عملية su جديدة (ولا إشعار «تم منح الروت») لكل أمر
     private fun execSu(script: String): Sh = try {
-        val p = ProcessBuilder("su", "-c", script).redirectErrorStream(true).start()
-        val out = p.inputStream.bufferedReader().readText()
-        p.waitFor(30, TimeUnit.SECONDS)
-        Sh(runCatching { p.exitValue() }.getOrDefault(-1), out.trim())
+        val (code, out) = com.star.wgauto.RootTools.su(script, 30)
+        Sh(code, out.trim())
     } catch (e: Exception) {
         Sh(-1, e.message ?: "")
     }

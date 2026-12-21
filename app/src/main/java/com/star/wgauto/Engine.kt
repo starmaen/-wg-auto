@@ -117,6 +117,10 @@ class Engine(ctx: Context, private val store: Store) {
     @Volatile
     private var manualHold = false
 
+    /** آخر قياس لـ IP/دولة الاتصال المباشر في المسار اليدوي: (وصف الشبكة، النتيجة، وقت القياس). */
+    @Volatile
+    private var manualDirectCache: Triple<String, ExitInfo, Long>? = null
+
     /** اختيار يدوي وصل أثناء انشغال المحرك — يُنفَّذ فور انتهاء العملية الحالية. */
     @Volatile
     private var pendingManualId: String? = null
@@ -616,15 +620,13 @@ class Engine(ctx: Context, private val store: Store) {
         fun connectManual(cfgId: String) {
         // الوضع اليدوي يُفعَّل بفعل المستخدم نفسه (لا بإعداد autoConfig)
         manualHold = true
-        if (status.value.busy) {
-            // لا نبتلع الضغطة بصمت: تُحفظ وتُنفَّذ فور انتهاء العملية الحالية
-            pendingManualId = cfgId
-            status.update { it.copy(message = "اختيارك محفوظ — سيُنفَّذ فور انتهاء العملية الحالية…") }
-            log("⏳ اختيار يدوي وصل أثناء الانشغال — سيُنفَّذ بعده فوراً")
-            return
-        }
         pendingManualId = null
+        // الاختيار اليدوي له الأولوية المطلقة: يُلغى أي فحص/مسح/اختيار تلقائي جارٍ فوراً
+        // بدل أن ينتظر الاختيار اليدوي في طابور خلفه (كان يظهر «اختيارك محفوظ» ولا يتصل).
+        netJob?.cancel()
+        scanJob?.cancel()
         runJob?.cancel()
+        status.update { it.copy(running = true, message = "جارٍ الاتصال بالكونفيج المختار…") }
         runJob = scope.launch {
             mutex.withLock {
                 try {
@@ -672,8 +674,14 @@ class Engine(ctx: Context, private val store: Store) {
         busySince = now()
         report.value = Report(rows = listOf(ConfigRow(cfg.id, cfg.name, state = "testing")))
         val under = NetUtil.underlying(NetUtil.all(cm))
-        val direct = under?.let { Probes.exitInfo(it.network, fast = true) }
-        if (direct != null) status.update { it.copy(directIp = direct.ip, directLoc = direct.loc) }
+        // IP/دولة الاتصال المباشر: نعيد استخدام قياس حديث لنفس الشبكة بدل فحص جديد (ثوانٍ) عند كل ضغطة
+        val netLabelNow = networkLabel()
+        val cachedDirect = manualDirectCache?.takeIf { it.first == netLabelNow && now() - it.third < 5 * 60_000 }
+        val direct = cachedDirect?.second ?: under?.let { Probes.exitInfo(it.network, fast = true) }
+        if (direct != null) {
+            if (cachedDirect == null) manualDirectCache = Triple(netLabelNow, direct, now())
+            status.update { it.copy(directIp = direct.ip, directLoc = direct.loc) }
+        }
         val s = store.settings.value
         val dns: DnsServer? =
             if (s.autoDns) store.dns.value.firstOrNull { it.enabled && !it.filtered }
@@ -682,10 +690,9 @@ class Engine(ctx: Context, private val store: Store) {
 
         downSafe()
         val raw = connectAndVerify(cfg, startMtu, dns?.ips() ?: emptyList(), direct)
-        // WARP: خروج سورياً/مخالف للتثبيت → بحث تلقائي عبر بدائل Endpoint قبل إعلان الاتصال
-        val ver = if (raw != null && isWarp(cfg))
-            warpForeignAssist(cfg, dns?.ips() ?: emptyList(), direct, raw) ?: raw
-        else raw
+        // اليدوي = ما اخترته بالضبط: لا بحث تلقائي عن Endpoint بديل ولا تعديل لنص الكونفيج.
+        // إن كان الخروج بنفس دولتك يظهر تحذير شفاف أدناه فقط.
+        val ver = raw
         if (ver != null) {
             markConnected(cfg, dns, emptyList(), ver, null, networkLabel(), direct, emptyList())
             // تحذير شفاف في كل مرة: شبكات Anycast مثل Cloudflare WARP قد تُعيد توجيهك لمركز
@@ -701,7 +708,11 @@ class Engine(ctx: Context, private val store: Store) {
             if (sameCountry) status.update { it.copy(message = "متصل ✔ لكن$note") }
             log("✔ تفعيل فردي: ${cfg.name} • ${ver.diag}$note")
             // تكميل الخلفية لهذا الكونفيج فقط: خروج مؤكد + DNS + سرعة — دون مساس بغيره
-            postConnectRefine(store.dns.value.filter { it.enabled && (!it.filtered || s.allowFilteredDns) })
+            // DNS اختاره المستخدم بنفسه → لا قياس ولا استبدال تلقائي له بعد الاتصال
+            postConnectRefine(
+                if (s.autoDns) store.dns.value.filter { it.enabled && (!it.filtered || s.allowFilteredDns) }
+                else emptyList()
+            )
         } else {
             // مع قاعدة التثبيت المتساهلة (TCP يكفي)، الفشل هنا حقيقي:
             // مفتاح منتهٍ/مبطل أو شبكة مقطوعة — لا استبعاد ظالم.
